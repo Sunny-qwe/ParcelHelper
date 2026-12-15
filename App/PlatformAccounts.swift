@@ -941,6 +941,14 @@ struct PlatformWebLogin: UIViewRepresentable {
             config.userContentController.add(context.coordinator, name: "pddQr")
         }
         let view = WKWebView(frame: .zero, configuration: config)
+        if qrLogin {
+            // The AUTH_LOGIN QR is a PC-web sub-session (isPCPlatform unlock);
+            // with a mobile Safari UA the server issues a mobile-web token
+            // that the PDD app scanner rejects (扫码不成功, reproduced with a
+            // fresh QR). Present a desktop UA so the token is a PC token,
+            // matching the standard PC scan-login flow.
+            view.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+        }
         view.navigationDelegate = context.coordinator
         view.uiDelegate = context.coordinator
         context.coordinator.attach(to: view)
