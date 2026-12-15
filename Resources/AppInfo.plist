@@ -25,6 +25,12 @@
 			</array>
 		</dict>
 	</array>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>将拼多多扫码登录二维码保存到相册，以便在拼多多 App 扫一扫中从相册确认登录。</string>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>pinduoduo</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>ParcelHelperWidgetGroup</key>

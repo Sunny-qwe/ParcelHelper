@@ -1,6 +1,8 @@
 import SwiftUI
 import WebKit
 import Security
+import Photos
+import UIKit
 
 // Based on the original Scripting project's platform list and login endpoints.
 // WebKit sessions remain on the device. Authentication is not equivalent to
@@ -915,15 +917,29 @@ struct PlatformWebLogin: UIViewRepresentable {
     let url: URL
     let platformID: String
     var accountID: String? = nil
+    var qrLogin: Bool = false
     let onAuthenticated: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(platformID: platformID, accountID: accountID, onAuthenticated: onAuthenticated)
+        Coordinator(platformID: platformID, accountID: accountID, qrLogin: qrLogin, onAuthenticated: onAuthenticated)
     }
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = ParcelAccounts.webStore(for: platformID, accountID: accountID)
+        if qrLogin {
+            // PDD AUTH_LOGIN QR sub-session (HandyCode 0.8.8, MIT): scan
+            // login coexists with the official app; SMS/password web login
+            // is what kicks it offline. Scripts only unlock the official
+            // QR entry on m.pinduoduo.net/login.html and hand the QR image
+            // to native code for album save + app-scan deep link.
+            for source in [PddQrLoginScript.source, PddQrLoginScript.verifySource] {
+                config.userContentController.addUserScript(WKUserScript(
+                    source: source, injectionTime: .atDocumentEnd,
+                    forMainFrameOnly: true))
+            }
+            config.userContentController.add(context.coordinator, name: "pddQr")
+        }
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
         view.uiDelegate = context.coordinator
@@ -938,24 +954,77 @@ struct PlatformWebLogin: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "pddQr")
         coordinator.detach(from: uiView)
         uiView.navigationDelegate = nil
         uiView.uiDelegate = nil
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKHTTPCookieStoreObserver {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKHTTPCookieStoreObserver, WKScriptMessageHandler {
         let platformID: String
         let accountID: String?
+        let qrLogin: Bool
         var onAuthenticated: () -> Void
+        private var lastQrDispatch = Date.distantPast
         private var completed = false
         private var verification: Task<Void, Never>?
         private var didLoadPage = false
         private var jdOrderPageLoaded = false
 
-        init(platformID: String, accountID: String?, onAuthenticated: @escaping () -> Void) {
+        init(platformID: String, accountID: String?, qrLogin: Bool = false,
+             onAuthenticated: @escaping () -> Void) {
             self.platformID = platformID
             self.accountID = accountID
+            self.qrLogin = qrLogin
             self.onAuthenticated = onAuthenticated
+        }
+
+        // QR image from the official login page: pad with white quiet zone,
+        // save to Photos, then jump to the PDD app's native scanner (album
+        // button shown). Fallbacks keep the flow usable if the scheme or
+        // photo permission is unavailable: the QR stays visible on page.
+        func userContentController(_ userContentController: WKUserContentController,
+                                   didReceive message: WKScriptMessage) {
+            guard qrLogin, message.name == "pddQr",
+                  let base64 = message.body as? String,
+                  base64.count < 512_000,
+                  let data = Data(base64Encoded: base64),
+                  let image = UIImage(data: data),
+                  Date().timeIntervalSince(lastQrDispatch) > 8 else { return }
+            lastQrDispatch = Date()
+            let padded = Self.padded(image)
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                let openScanner = {
+                    DispatchQueue.main.async {
+                        let scan = URL(string: "pinduoduo://com.xunmeng.pinduoduo/qr_scan.html?show_album_button=true")!
+                        UIApplication.shared.open(scan) { ok in
+                            if !ok, let app = URL(string: "pinduoduo://") {
+                                UIApplication.shared.open(app)
+                            }
+                        }
+                    }
+                }
+                guard status == .authorized || status == .limited else {
+                    openScanner()
+                    return
+                }
+                PHPhotoLibrary.shared().performChanges {
+                    PHAssetChangeRequest.creationRequestForAsset(from: padded)
+                } completionHandler: { _, _ in openScanner() }
+            }
+        }
+
+        private static func padded(_ image: UIImage) -> UIImage {
+            let pad = max(image.size.width, image.size.height) * 0.12
+            let size = CGSize(width: image.size.width + pad * 2,
+                              height: image.size.height + pad * 2)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = image.scale
+            return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+                UIColor.white.setFill()
+                ctx.fill(CGRect(origin: .zero, size: size))
+                image.draw(at: CGPoint(x: pad, y: pad))
+            }
         }
 
         func attach(to view: WKWebView) {
@@ -1064,4 +1133,104 @@ struct PlatformWebLogin: UIViewRepresentable {
         })()
         """#
     }
+}
+
+// Adapted from HandyCode pdd-qr-login.js / pdd-qr-verify.js (MIT License,
+// Copyright (c) 2026 HandyCode contributors). Unlocks the official PDD
+// AUTH_LOGIN QR entry hidden on the mobile login page; the QR sub-session
+// is isolated from the official app session, so both stay online.
+enum PddQrLoginScript {
+    static let source = #"""
+    ;(function(){'use strict';
+    if(window.top!==window||location.origin!=='https://m.pinduoduo.net'||location.pathname!=='/login.html')return;
+    if(window.__phPddQr){window.__phPddQr.sync();return;}
+    var cached=null,armed=false,armedAt=0,opened=false,dispatched=false,queued=false;
+    function valid(s){return !!s&&typeof s==='object'&&typeof s.showQRCodeLoginPopup==='function'&&typeof s.hideQRCodeLogin==='function';}
+    function inspect(root){var seen=[],q=[{f:root,d:0}];
+      while(q.length&&seen.length<180){var it=q.shift(),f=it.f;
+        if(!f||typeof f!=='object'||seen.indexOf(f)!==-1)continue;seen.push(f);
+        var a=f.memoizedProps&&f.memoizedProps.store;if(valid(a))return a;
+        var b=f.stateNode&&f.stateNode.props&&f.stateNode.props.store;if(valid(b))return b;
+        if(it.d<40){if(f.return)q.push({f:f.return,d:it.d+1});
+          if(f.child)q.push({f:f.child,d:it.d+1});
+          if(f.sibling)q.push({f:f.sibling,d:it.d+1});}}
+      return null;}
+    function store(){if(valid(cached))return cached;
+      var roots=[],login=document.getElementById('login'),main=document.getElementById('main');
+      if(login)roots.push(login);if(main&&main!==login)roots.push(main);
+      [login,main].forEach(function(el){if(el&&el.querySelectorAll){
+        var c=el.querySelectorAll('*');for(var i=0;i<c.length&&i<40;i++)roots.push(c[i]);}});
+      for(var r=0;r<roots.length;r++){var node=roots[r];if(!node||typeof node!=='object')continue;
+        var keys=Object.keys(node);
+        for(var k=0;k<keys.length;k++){var key=keys[k];
+          if(/^__react(?:Fiber|InternalInstance)\$/.test(key)){
+            var f=inspect(node[key]);if(f){cached=f;return f;}}
+          else if(key==='_reactRootContainer'){var c=node[key];
+            var internal=c&&(c._internalRoot||c);
+            var fr=inspect(internal&&internal.current);if(fr){cached=fr;return fr;}}}}
+      return null;}
+    function unlock(){var s=store();if(!s)return null;
+      if(!s.qrcodeLoginConfig||!s.qrcodeLoginConfig.show){
+        s.qrcodeLoginConfig=Object.assign({},s.qrcodeLoginConfig||{},{show:true});}
+      if(!s.isPCPlatform)s.isPCPlatform=true;
+      var box=document.querySelector('#login .main .login-box');
+      if(box){var btns=box.querySelectorAll('.qrcode-login');
+        for(var i=0;i<btns.length;i++){var label=(btns[i].querySelector&&btns[i].querySelector('span'))||btns[i];
+          if(label&&label.textContent&&label.textContent.trim()==='扫码登录')label.textContent='一键扫码登录';
+          if(!btns[i].__phBound){btns[i].__phBound=true;
+            btns[i].addEventListener('click',function(){armed=true;armedAt=Date.now();dispatched=false;});}}}
+      if(!opened){opened=true;armed=true;armedAt=Date.now();
+        try{s.showQRCodeLoginPopup();}catch(e){}}
+      return s;}
+    function qrData(container){if(!container)return '';
+      var img=container.querySelector('.qr-code-wrapper img.qr-code-box')||container.querySelector('.qr-code-wrapper img');
+      if(img){var src=(img.getAttribute&&img.getAttribute('src'))||img.src||'';
+        if(src.indexOf('data:image/png;base64,')===0){
+          var d=src.slice(22).trim();if(d&&d.length<512000)return d;}}
+      var canvas=container.querySelector('.qr-code-wrapper canvas');
+      if(canvas&&canvas.toDataURL){try{var u=canvas.toDataURL('image/png')||'';
+        if(u.indexOf('data:image/png;base64,')===0){
+          var cd=u.slice(22).trim();if(cd&&cd.length<512000)return cd;}}catch(e){}}
+      return '';}
+    function enhance(){var container=document.querySelector('.qr-code-login-container');
+      if(!container)return;
+      if(container.querySelector('.success-area')){armed=false;return;}
+      var mask=container.querySelector('.qr-code-mask');
+      if(mask&&mask.querySelector('.refresh-btn')){armed=false;dispatched=false;return;}
+      var data=qrData(container);
+      if(data&&armed&&!dispatched&&Date.now()-armedAt<=20000){
+        dispatched=true;armed=false;
+        if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.pddQr){
+          window.webkit.messageHandlers.pddQr.postMessage(data);}}}
+    function sync(){queued=false;try{unlock();enhance();}catch(e){}}
+    if(typeof MutationObserver==='function'){
+      new MutationObserver(function(){if(queued)return;queued=true;setTimeout(sync,0);})
+        .observe(document.documentElement||document,
+          {childList:true,subtree:true,attributes:true,attributeFilter:['style','src','class']});}
+    var tries=0;var timer=setInterval(function(){sync();if(++tries>40)clearInterval(timer);},500);
+    window.__phPddQr={sync:sync};sync();})();
+    """#
+    static let verifySource = #"""
+    ;(function(){'use strict';
+    if(window.top!==window||location.origin!=='https://m.pinduoduo.net')return;
+    if(location.pathname!=='/psnl_verification.html'&&location.pathname!=='/login_verification.html')return;
+    var q={};location.search.replace(/^\?/,'').split('&').forEach(function(pair){
+      var i=pair.indexOf('=');if(i>0){try{q[decodeURIComponent(pair.slice(0,i))]=decodeURIComponent(pair.slice(i+1));}catch(e){}}});
+    if(q.from!=='qr_code_login')return;
+    if(window.__phPddQrVerify)return;window.__phPddQrVerify=true;
+    var ENTRY='https://m.pinduoduo.net/mdkd/package?tab=ID_CODE';
+    var done=false,sawTicket=0;
+    function go(delay){if(done)return;done=true;
+      setTimeout(function(){location.replace(ENTRY);},delay);}
+    if(window.fetch){var orig=window.fetch;
+      window.fetch=function(){var args=arguments;
+        return orig.apply(this,args).then(function(resp){
+          try{var url=String(args[0]&&(args[0].url||args[0])||'');
+            if(url.indexOf('api/sigerus/auth/ticket')!==-1){sawTicket=Date.now();
+              resp.clone().text().then(function(t){
+                if(t&&t.indexOf('success')!==-1)go(600);}).catch(function(){});}}catch(e){}
+          return resp;});};}
+    setTimeout(function(){if(sawTicket)go(0);},15000);
+    })();
+    """#
 }

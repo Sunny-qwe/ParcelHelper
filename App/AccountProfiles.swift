@@ -619,6 +619,7 @@ struct MultiAccountPage: View {
     @State private var busy: String?
     @State private var notice: String?
     @State private var pddConsent = false
+    @State private var qrLoginAccount: ParcelAccountProfile?
     @AppStorage("native.pdd.webAccessAllowed") private var pddWebEnabled = false
 
     // Taobao and Cainiao intentionally share login storage and the selected
@@ -690,6 +691,36 @@ struct MultiAccountPage: View {
                 .disabled(!accountsLoaded || loginAccount != nil || pddConsent ||
                           busy != nil || confirmingLoginID != nil)
                 if kind == "pdd" {
+                    Button {
+                        loginError = nil
+                        let account = ParcelAccounts.prepare(kind)
+                        draftAccount = account
+                        qrLoginAccount = account
+                        pddWebEnabled = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "qrcode.viewfinder")
+                                .font(.system(size: 21)).foregroundStyle(.blue)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("一键扫码登录")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                Text("二维码存相册后跳拼多多扫一扫确认，与官方 App 同时在线不互挤")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12)).foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 19)
+                        .frame(maxWidth: .infinity, minHeight: 64)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                    in: RoundedRectangle(cornerRadius: 25))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!accountsLoaded || loginAccount != nil ||
+                              qrLoginAccount != nil || busy != nil ||
+                              confirmingLoginID != nil)
                     Toggle("允许拼多多网页授权及同步", isOn: $pddWebEnabled)
                         .tint(.blue)
                     Text("小号登录后可通过拼多多官方页面绑定收件手机号。")
@@ -751,6 +782,49 @@ struct MultiAccountPage: View {
                             }
                             .disabled(confirmingLoginID != nil)
                         }
+                    }
+                }
+            }
+            .interactiveDismissDisabled(confirmingLoginID != nil)
+            .alert("账号授权", isPresented: Binding(
+                get: { loginError != nil }, set: { if !$0 { loginError = nil } }
+            )) {
+                Button("确定") { loginError = nil }
+            } message: { Text(loginError ?? "") }
+        }
+        .sheet(item: $qrLoginAccount, onDismiss: {
+            let unfinished = draftAccount
+            draftAccount = nil
+            loginError = nil
+            Task {
+                if let unfinished { await ParcelAccounts.discard(unfinished) }
+                await reload()
+            }
+        }) { account in
+            NavigationStack {
+                PlatformWebLogin(url: URL(string: "https://m.pinduoduo.net/login.html")!,
+                                 platformID: "pdd", accountID: account.id,
+                                 qrLogin: true) {
+                    finishLogin(account)
+                }
+                .navigationTitle("拼多多扫码登录 · " + account.nickname)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("取消") { qrLoginAccount = nil }
+                            .disabled(confirmingLoginID != nil)
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            finishLogin(account)
+                        } label: {
+                            if confirmingLoginID == account.id {
+                                ProgressView()
+                            } else {
+                                Text("完成授权")
+                            }
+                        }
+                        .disabled(confirmingLoginID != nil)
                     }
                 }
             }
@@ -827,14 +901,16 @@ struct MultiAccountPage: View {
     @State private var pendingPddAccount: ParcelAccountProfile?
 
     private func finishLogin(_ account: ParcelAccountProfile) {
-        guard loginAccount?.id == account.id, confirmingLoginID == nil else { return }
+        guard loginAccount?.id == account.id || qrLoginAccount?.id == account.id,
+              confirmingLoginID == nil else { return }
         // Auto-login callbacks and the user's Done button can fire together.
         // A single in-flight verification must own the draft and its store.
         confirmingLoginID = account.id
         Task { @MainActor in
             defer { confirmingLoginID = nil }
             let valid = await ParcelAccounts.hasSession(kind, accountID: account.id)
-            guard loginAccount?.id == account.id else { return }
+            guard loginAccount?.id == account.id ||
+                  qrLoginAccount?.id == account.id else { return }
             guard valid else {
                 loginError = "尚未验证登录成功。请在当前平台页面完成验证；未授权的账号不会保存。"
                 return
@@ -844,12 +920,14 @@ struct MultiAccountPage: View {
                     loginError = "尚未取得有效登录会话，账号不会被保存。"
                     return
                 }
-                guard loginAccount?.id == account.id else { return }
+                guard loginAccount?.id == account.id ||
+                      qrLoginAccount?.id == account.id else { return }
                 ParcelAccounts.select(draft.id, for: kind)
                 draftAccount = nil
                 notice = "账号已授权并添加，已设为默认账号。"
             }
             loginAccount = nil
+            qrLoginAccount = nil
             await reload()
             // A verified login should fetch this account's orders immediately;
             // the normal foreground refresh interval may not be due yet.
