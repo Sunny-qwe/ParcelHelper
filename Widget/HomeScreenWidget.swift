@@ -28,15 +28,10 @@ struct ParcelHomeProvider: TimelineProvider {
         // or launch the containing app; iOS can defer this date.
         // Use the app's configured preference exported in the snapshot.
         // WidgetKit may defer the resulting timeline date.
-        let preferred = TimeInterval(max(5, min(120, entry.model.refreshMinutes ?? 15))) * 60
-        let interval: TimeInterval
-        if entry.model.pendingTotal > 0 {
-            interval = max(30 * 60, preferred)
-        } else if entry.model.transitTotal > 0 {
-            interval = max(3 * 60 * 60, preferred)
-        } else {
-            interval = max(12 * 60 * 60, preferred)
-        }
+        let interval = RefreshPolicy.widgetDelay(hasSnapshot: entry.snapshotReady,
+                                                  pending: entry.model.pendingTotal,
+                                                  transit: entry.model.transitTotal,
+                                                  preferredMinutes: entry.model.refreshMinutes ?? 15)
         completion(Timeline(entries: [entry],
                             policy: .after(Date().addingTimeInterval(interval))))
     }
@@ -61,7 +56,7 @@ struct MarkParcelPickedIntent: AppIntent {
     func perform() async throws -> some IntentResult {
         guard HomeWidgetSharedStore.requestPickup(parcelID) else {
             throw NSError(domain: "ParcelHelperWidget", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "小组件没有可用的共享 App Group"])
+                          userInfo: [NSLocalizedDescriptionKey: "小组件无法访问配置的 App Group 或该包裹已不在待取列表"])
         }
         WidgetCenter.shared.reloadTimelines(ofKind: HomeWidgetSharedStore.kind)
         return .result()

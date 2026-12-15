@@ -8,11 +8,31 @@ enum RefreshPolicy {
         return max(5, min(120, configured))
     }
 
-    static func backgroundDelay(hasPending: Bool, hasActive: Bool) -> TimeInterval {
-        let preferred = TimeInterval(minutes * 60)
-        if hasPending { return max(30 * 60, preferred) }
+    static func backgroundDelay(hasPending: Bool, hasActive: Bool,
+                                discoveringNew: Bool = false,
+                                nearArrival: Bool = false,
+                                lowPower: Bool = false,
+                                preferredMinutes: Int = minutes) -> TimeInterval {
+        let preferred = TimeInterval(max(5, min(120, preferredMinutes)) * 60)
+        if lowPower { return max(6 * 3600, preferred) }
+        if hasPending || nearArrival { return max(30 * 60, preferred) }
         if hasActive { return max(3 * 3600, preferred) }
+        return max((discoveringNew ? 6 : 12) * 3600, preferred)
+    }
+
+    // WidgetKit uses this only as a suggested date, not an execution timer.
+    static func widgetDelay(hasSnapshot: Bool, pending: Int, transit: Int,
+                            preferredMinutes: Int) -> TimeInterval {
+        let preferred = TimeInterval(max(5, min(120, preferredMinutes)) * 60)
+        if !hasSnapshot || pending > 0 { return max(30 * 60, preferred) }
+        if transit > 0 { return max(3 * 3600, preferred) }
         return max(12 * 3600, preferred)
+    }
+
+    static func shouldReloadTimestamp(previous: Date, current: Date) -> Bool {
+        guard current > previous else { return false }
+        return previous == .distantPast || current.timeIntervalSince(previous) >= 30 * 60 ||
+            !Calendar.current.isDate(previous, inSameDayAs: current)
     }
 }
 
@@ -55,11 +75,21 @@ enum HomeWidgetSharedStore {
         Bundle.main.object(forInfoDictionaryKey: "ParcelHelperWidgetGroup") as? String ?? ""
     }
 
+    static func validGroup(_ group: String) -> Bool {
+        group.range(of: #"^group\.[A-Za-z0-9][A-Za-z0-9.-]*$"#, options: .regularExpression) != nil &&
+        !group.contains("..") && !group.hasSuffix(".")
+    }
+
     private static var groupURL: URL? {
         let group = configuredGroup
-        guard group.hasPrefix("group."), !group.contains("$(") else { return nil }
-        return FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: group)
+        guard validGroup(group) else { return nil }
+        #if os(iOS) || os(macOS)
+        guard let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group),
+              FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return url
+        #else
+        return nil
+        #endif
     }
 
     static var activeGroup: String? {
@@ -69,8 +99,7 @@ enum HomeWidgetSharedStore {
     static var isAvailable: Bool { groupURL != nil }
 
     static var hasSnapshot: Bool {
-        guard let url = snapshotURL else { return false }
-        return FileManager.default.fileExists(atPath: url.path)
+        canReadSnapshot
     }
 
     static var canReadSnapshot: Bool {
@@ -112,7 +141,6 @@ enum HomeWidgetSharedStore {
         guard let url = snapshotURL else { return (false, false) }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(snapshot) else { return (false, false) }
         let previous = (try? Data(contentsOf: url))
             .flatMap { try? JSONDecoder().decode(HomeWidgetSnapshot.self, from: $0) }
         var lhs = snapshot
@@ -120,7 +148,11 @@ enum HomeWidgetSharedStore {
         lhs.lastSync = .distantPast
         rhs.lastSync = .distantPast
         let changed = previous == nil ||
-            (try? encoder.encode(lhs)) != (try? encoder.encode(rhs))
+            (try? encoder.encode(lhs)) != (try? encoder.encode(rhs)) ||
+            (previous.map { RefreshPolicy.shouldReloadTimestamp(previous: $0.lastSync, current: snapshot.lastSync) } ?? false)
+        var published = snapshot
+        if !changed, let previous { published.lastSync = previous.lastSync }
+        guard let data = try? encoder.encode(published) else { return (false, false) }
         do {
             if (try? Data(contentsOf: url)) != data {
                 try data.write(to: url, options: .atomic)
@@ -164,8 +196,11 @@ enum HomeWidgetSharedStore {
     }
 
     static func clearPicked(_ ids: [String]) {
-        guard let dir = operationsURL else { return }
-        for id in ids where UUID(uuidString: id) != nil {
+        guard let dir = operationsURL, let url = snapshotURL,
+              let data = try? Data(contentsOf: url),
+              let snapshot = try? JSONDecoder().decode(HomeWidgetSnapshot.self, from: data) else { return }
+        let pending = Set(snapshot.pending.map { $0.id })
+        for id in ids where UUID(uuidString: id) != nil && !pending.contains(id) {
             try? FileManager.default.removeItem(at: dir.appendingPathComponent(id + ".txt"))
         }
     }

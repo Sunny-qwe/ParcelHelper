@@ -17,9 +17,13 @@ ParcelHelper 现已包含两种不同的 WidgetKit 内容：
 
 不要直接复制别人证书详情中的 Group 名称。Group ID 必须属于自己有效的描述文件；第三方签名不保证 App Group 数据共享可用。
 
+## 共享方式
+
+桌面小组件仅通过配置的 App Group 交换本地包裹快照。默认 IPA 不会为重签名证书自动获得共享权限；若默认组未获授权，请使用自己证书支持的组手动构建。主 App 的诊断不代表 Widget 已通过验证。
+
 ## 自己的 App Group：最简步骤
 
-要使用桌面小组件，**需要在 GitHub 手动构建时输入自己证书允许的 App Groups**。成功签名的小组件不必使用仓库示例组。
+如果通用 IPA 无法匹配签名组，可在 GitHub 手动构建时输入自己证书允许的 App Groups。成功签名的小组件不必使用仓库示例组。
 
 图文教程（含截图）：[置顶 Issue #2](https://github.com/O96u/ParcelHelper/issues/2) · 图源 [docs/guide/widget-self-sign](https://github.com/O96u/ParcelHelper/tree/main/docs/guide/widget-self-sign)
 
@@ -28,7 +32,7 @@ ParcelHelper 现已包含两种不同的 WidgetKit 内容：
 3. 下载生成的 IPA，使用 LCSign 等签名工具保留 Widget 扩展，并确认主 App、Widget 使用同一个被允许的 App Group。
 4. 安装后在 App 的「设置 → 小组件」确认「当前签名可访问」，再点击「重新写入小组件数据」。
 
-手动构建产生 **Pre-release**（例如 `v1.2.0-pre.42`），**不会**成为 Releases 页的 Latest。推送 `v1.2.x` 标签才是正式 Latest。GitHub 的 IPA 构建本身不会自动颁发签名权限。
+手动构建产生 **Pre-release**（例如 `v1.2.0-pre.42`），**不会**成为 Releases 页的 Latest。推送 `v1.2.x` 标签或显式修改 main 的 `.github/release-version` 版本请求才触发正式 Latest。GitHub 的 IPA 构建本身不会自动颁发签名权限。
 
 ## 构建配置
 
@@ -36,8 +40,8 @@ Xcode 工程中的 `PH_WIDGET_GROUP` 默认是示例值 `group.com.muxui.ParcelH
 
 GitHub Actions 构建未签名 IPA 时指定 Group ID：
 
-- **手动预发布（推荐自用签名）：** **Actions → Build ParcelHelper IPA → Run workflow**，必填 `widget_group`（`group.xxx`）。产出为 Pre-release，仅供下载对应 IPA，不替换 Latest。
-- **正式版标签发版：** 维护者推送 `v1.2.x` 标签；可选用仓库变量 **`PH_WIDGET_GROUP`**（Settings → Actions → Variables）作为正式构建默认值。未配置时使用示例 `group.com.muxui.ParcelHelper` 并给出警告。
+- **手动预发布（推荐自用签名）：** **Actions → Build ParcelHelper IPA → Run workflow**。优先采用显式 `widget_group`，其次在 `use_repository_widget_group` 勾选时采用仓库 Variables/Secrets 的 `PH_WIDGET_GROUP`，均无值时使用默认组。取消勾选且留空输入，可直接测试通用配置。产出为 Pre-release，不替换 Latest。
+- **正式版标签发版：** 维护者推送 `v1.2.x` 标签，或显式更新 main 的 `.github/release-version`；始终使用 `group.com.muxui.ParcelHelper`，不读取仓库自定义 `PH_WIDGET_GROUP`。
 
 构建过程会检查**主 App 和 Widget 两份 Info.plist 的共享组值是否一致**。但构建是未签名的，此检查不代表设备安装时已有实际权限。
 
@@ -50,7 +54,7 @@ GitHub Actions 构建未签名 IPA 时指定 Group ID：
 - App 原始包裹文件仍在 App 私有 Documents，**不会搬迁、覆盖或清空现有包裹**。
 - App 写入一个只含待取、在途包裹摘要的 `parcelhelper-widget.json`，**不写 Cookie、账号 Token、Keychain 密钥**。
 - 组件上的圆圈使用 iOS 17+ AppIntent 写入逐包裹操作文件。组件先隐藏已标记项；打开 App 时才正式写回 ParcelStore，成功落盘后清理操作文件。
-- 刷新时机由 iOS 调度。WidgetKit 的 30 分钟时间线刷新只是建议，**不是每 30 分钟后台联网**。
+- 刷新时机由 iOS 调度。WidgetKit 建议待取或无快照时至少 30 分钟、在途至少 3 小时、无包裹至少 12 小时检查本地快照，**并不是定时后台联网**。内容变化时请求刷新，无变化时节制同步时间更新；手动重新写入会主动请求刷新。
 - 没有可用的共享 Group 时，扩展仍可以构建，但组件不会读取真实包裹数据。
 
 ## 常见问题：显示「当前签名未配置 / 等待小组件共享数据」
@@ -76,4 +80,4 @@ GitHub Actions 构建未签名 IPA 时指定 Group ID：
 如找不到「包裹助手」，优先排查 **Widget 扩展单独签名、Bundle ID、扩展的 provisioning profile**，而不是刷新间隔。
 ## 只保留最新构建
 
-仓库的 GitHub Actions 为同一分支设置了 `concurrency.cancel-in-progress: true`。当 `main` 新提交或再次运行 Workflow，旧的**排队中/执行中**任务会自动取消，只继续最新一次；不会删除历史任务记录或已经发布的 Release。手动用专用 App Group 构建时，请避免在它执行期间继续向 `main` 推送，否则也会被最新运行取消。
+源码验证工作流（PR Swift Build）对同一分支设置了 `concurrency.cancel-in-progress: true`，新的源码验证会取消旧任务。IPA 打包工作流独立调度，正式标签与手动预发布互不取消；排队中表示尚未获得 Runner，不代表编译失败。历史记录和已发布 Release 不会因此删除。

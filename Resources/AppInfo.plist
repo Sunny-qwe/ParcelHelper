@@ -6,12 +6,14 @@
 	<string>包裹助手</string>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
-		<string>com.muxui.ParcelHelper.refresh</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).refresh</string>
 	</array>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>
 	</array>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>仅在你主动使用拼多多扫码登录时保存官方登录二维码，供拼多多扫一扫从相册选择。</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>CFBundleURLTypes</key>

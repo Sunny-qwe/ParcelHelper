@@ -24,6 +24,7 @@ import SwiftUI
         // An unstructured Task does not inherit the view task's cancellation.
         let worker = Task { @MainActor () -> [String] in
             let results = await performRefresh(force: force)
+            ParcelBackgroundRefresh.scheduleNext()
             activeRefresh = nil
             return results
         }
@@ -48,6 +49,7 @@ import SwiftUI
         }
         var updated = 0
         var queried = false
+        var fresh = false
         for parcel in candidates.prefix(3) {
             guard !Task.isCancelled, let mail = parcel.mailNo else { break }
             let key = "native.subscription.at." + parcel.uuid
@@ -65,7 +67,10 @@ import SwiftUI
                 TrackMerge.apply(to: &current, nodes: found.nodes, summary: found.latest)
                 if !found.company.isEmpty { current.trackCompany = found.company }
                 if !found.shipperCode.isEmpty { current.shipperCode = found.shipperCode }
-                if !found.isCached { current.trackUpdatedAt = Date().timeIntervalSince1970 * 1000 }
+                if !found.isCached {
+                    current.trackUpdatedAt = Date().timeIntervalSince1970 * 1000
+                    fresh = true
+                }
                 if current != previous {
                     store.upsert(current, persistNow: false)
                     queried = true
@@ -78,7 +83,8 @@ import SwiftUI
                 ParcelRunLog.record("物流订阅", "本次查询失败，等待下一轮重试", level: "警告")
             }
         }
-        if queried { store.persist() }
+        if fresh { UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "native.home.lastRefresh") }
+        if queried || fresh { store.persist() }
         return updated
     }
 

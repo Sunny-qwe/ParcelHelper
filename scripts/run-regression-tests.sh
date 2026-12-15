@@ -14,10 +14,12 @@ run_swift() {
   "$work/$name"
 }
 run_swift parcel-model Shared/Models.swift Tests/ParcelModelTests.swift
+run_swift widget-group Shared/HomeWidgetSnapshot.swift Tests/WidgetGroupTests.swift
 run_swift clipboard App/Parser.swift Tests/ClipboardParserTests.swift
 run_swift douyin Shared/Models.swift App/Parser.swift App/DouyinImport.swift Tests/DouyinParserTests.swift
 run_swift performance Shared/Models.swift Tests/ParcelPerformanceTests.swift
 echo "== JD order fixtures =="
 node Tests/JDOrdersHookTests.mjs
 node Tests/CainiaoIdentityPhaseTests.mjs
+node Tests/PddVisibleQRTests.mjs
 echo "PASS: all offline regression suites"
