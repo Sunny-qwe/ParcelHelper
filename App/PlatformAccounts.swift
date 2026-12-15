@@ -947,7 +947,7 @@ struct PlatformWebLogin: UIViewRepresentable {
         view.allowsBackForwardNavigationGestures = true
         let stack = UIStackView()
         stack.axis = .vertical
-        if platformID == "pdd" {
+        if platformID == "pdd" && !qrLogin {
             let button = UIButton(type: .system)
             var configuration = UIButton.Configuration.tinted()
             configuration.title = "一键扫码登录"
@@ -1058,15 +1058,17 @@ struct PlatformWebLogin: UIViewRepresentable {
         }
 
         private static func padded(_ image: UIImage) -> UIImage {
-            let pad = max(image.size.width, image.size.height) * 0.12
-            let size = CGSize(width: image.size.width + pad * 2,
-                              height: image.size.height + pad * 2)
+            // HandyCode framing: QR scaled to 512px centred on a 640px white
+            // canvas, nearest-neighbour so modules stay crisp for scanners.
+            let size = CGSize(width: 640, height: 640)
             let format = UIGraphicsImageRendererFormat()
-            format.scale = image.scale
+            format.scale = 1
+            format.opaque = true
             return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
                 UIColor.white.setFill()
                 ctx.fill(CGRect(origin: .zero, size: size))
-                image.draw(at: CGPoint(x: pad, y: pad))
+                ctx.cgContext.interpolationQuality = .none
+                image.draw(in: CGRect(x: 64, y: 64, width: 512, height: 512))
             }
         }
 
@@ -1416,8 +1418,12 @@ enum PddQrLoginScript {
           if(label&&label.textContent&&label.textContent.trim()==='扫码登录')label.textContent='一键扫码登录';
           if(!btns[i].__phBound){btns[i].__phBound=true;
             btns[i].addEventListener('click',function(){armed=true;armedAt=Date.now();dispatched=false;});}}}
-      if(!opened){opened=true;armed=true;armedAt=Date.now();
-        try{s.showQRCodeLoginPopup();}catch(e){}}
+      if(box&&!btns.length&&!box.querySelector('.ph-qr-fallback')){
+        var fb=document.createElement('div');fb.className='qrcode-login ph-qr-fallback';
+        var sp=document.createElement('span');sp.textContent='一键扫码登录';fb.appendChild(sp);
+        fb.addEventListener('click',function(){armed=true;armedAt=Date.now();dispatched=false;
+          var cur=store();if(cur){try{cur.showQRCodeLoginPopup();}catch(e){}}});
+        box.appendChild(fb);}
       return s;}
     function qrData(container){if(!container)return '';
       var img=container.querySelector('.qr-code-wrapper img.qr-code-box')||container.querySelector('.qr-code-wrapper img');
@@ -1433,7 +1439,7 @@ enum PddQrLoginScript {
       if(!container)return;
       if(container.querySelector('.success-area')){armed=false;return;}
       var mask=container.querySelector('.qr-code-mask');
-      if(mask&&mask.querySelector('.refresh-btn')){armed=false;dispatched=false;return;}
+      if(mask){if(mask.querySelector('.refresh-btn')){armed=false;dispatched=false;}return;}
       var data=qrData(container);
       if(data&&armed&&!dispatched&&Date.now()-armedAt<=20000){
         dispatched=true;armed=false;
