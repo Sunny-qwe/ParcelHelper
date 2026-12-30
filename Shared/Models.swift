@@ -35,6 +35,8 @@ enum ShipmentImport {
     static func cancelledWaybill(_ text: String) -> Bool {
         guard !text.isEmpty else { return false }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if value.range(of: #"^(?:WAYBILL|PACKAGE|LOGISTICS|SHIPMENT|EXPRESS|ORDER)_?CANCEL(?:ED|LED|_SUCCESS)?$"#, options: .regularExpression) != nil { return true }
+        if ["取消发货", "已取消揽收", "商家已取消发货", "物流已取消", "已取消该包裹"].contains(value) { return true }
         if ["CANCEL", "CANCELLED", "CANCELED", "ORDER_CANCEL", "ORDER_CANCELLED",
             "ORDER_CANCELED", "WAYBILL_CANCEL", "PACKAGE_CANCEL", "已取消", "已撤销", "已作废",
             "取消成功", "取消寄件", "已取消寄件", "已取消发货"].contains(value) { return true }
@@ -46,12 +48,18 @@ enum ShipmentImport {
         guard !text.isEmpty else { return false }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if ["RETURN", "RETURNING", "RETURNED", "RETURN_SHIPPING", "REVERSE",
-            "退货", "退件", "退货中", "退货待取件", "退货待揽收", "待寄回", "已寄回"].contains(value.uppercased()) { return true }
+            "退货", "退件", "退货中", "RETURN_PICKUP", "RETURN_TO_SELLER", "REVERSE_LOGISTICS", "退货待取件", "退货待揽收", "待寄回", "已寄回"].contains(value.uppercased()) { return true }
         if ["退货申请已取消", "退货已取消", "取消退货", "退货物流已取消", "退货取消"].contains(where: value.contains) { return false }
         if ["如需退货", "若需退货", "退货物流保障", "退货运费险", "申请退货", "退货须知"].contains(where: value.contains) { return false }
+        if ["等待快递员上门取件", "待快递员取件", "等待快递员揽收", "退货待上门取件", "退货取件中", "退货待取件", "上门取退", "退货寄回"].contains(where: value.contains) { return true }
         return Parcel.isReturn(value) || ["退货物流", "退货运单", "退货快递", "退货包裹", "退货寄件",
             "退货运输中", "退货已发出", "退货已寄出", "退货已签收", "退货成功", "退回卖家",
             "寄回商家", "寄回卖家", "逆向物流", "商家已签收退货"].contains(where: value.contains)
+    }
+
+    static func pddCompleted(_ status: String) -> Bool {
+        let label = status.trimmingCharacters(in: .whitespacesAndNewlines)
+        return finishedOrder(label) || ["已签收", "待评价", "已评价", "等待评价", "待晒单", "交易完成"].contains(label)
     }
 
     static func finishedOrder(_ status: String) -> Bool {
@@ -338,6 +346,13 @@ struct Parcel: Codable, Identifiable, Hashable {
             !Self.confirmsRecipientPickup(text) && !Self.isReturn(text)
     }
 
+    func needsRouteRefresh(at now: Date = Date()) -> Bool {
+        guard isTransit || isPending else { return false }
+        guard let updated = trackUpdatedAt else { return true }
+        let age = now.timeIntervalSince1970 - updated / 1000
+        return age < 0 || age >= 15 * 60
+    }
+
     var currentTrackingStatus: TrackingStatus? {
         let node = TrackMerge.latest(trackNodes)
         let text = trackingText(for: node)
@@ -351,11 +366,19 @@ struct Parcel: Codable, Identifiable, Hashable {
     var isDone: Bool { lifecycle == .picked }
     /// Some JD doorstep deliveries say "您的订单已送达" without "已签收".
     /// Arrival at a pickup location is not confirmation of recipient delivery.
+    static func confirmsDropoff(_ text: String) -> Bool {
+        guard text.contains("签收"), text.contains("由") else { return false }
+        let value = text.filter { !$0.isWhitespace }
+        guard !isReturn(value),
+              !["未签收", "待签收", "签收失败", "拒收", "待取件", "请取件", "驿站", "快递柜", "代收点", "暂存", "自提点", "如需", "预计"].contains(where: value.contains) else { return false }
+        return value.range(of: #"已由[【（(]?(?:门口|家门口|家人|家属|指定地点|指定位置)[】）)]?(?:代为|代)?签收"#, options: .regularExpression) != nil
+    }
+
     static func confirmsFinalDelivery(_ text: String) -> Bool {
         guard !text.isEmpty else { return false }
         // A station can deliver to the recipient; explicit signature method
         // is stronger than merely mentioning a station in the same sentence.
-        if confirmsPersonalSignature(text) { return true }
+        if confirmsPersonalSignature(text) || confirmsDropoff(text) { return true }
         let station = ["驿站", "代收点", "快递柜", "自提柜", "自提点", "分拨中心",
                        "转运中心", "集散中心", "网点", "派送中", "正在派送",
                        "待取件", "请取件", "暂存", "代签收", "未送达", "未签收"]
@@ -421,10 +444,12 @@ struct Parcel: Codable, Identifiable, Hashable {
         // A generic signature code can include station handoffs. Use the
         // event details to distinguish them when no specific code is present.
         if let status, status != .signed {
+            if status == .pending && confirmsDropoff(text) { return .signed }
             if status == .pending && confirmsStationSignature(text) { return .signed }
             return status
         }
         if isReturn(text) { return .returned }
+        if confirmsDropoff(text) { return .signed }
         if ["拒收", "配送异常", "派送异常", "物流异常"].contains(where: text.contains) {
             return .exception
         }

@@ -37,6 +37,17 @@ const grouped = await read(list, {rawData:{orders:[{type:2,orders:[
   {orderSn:'261229-123457',orderStatusPrompt:'运输中',orderGoods:[{goodsName:'鼠标'}]}
 ]}]}});
 assert.deepEqual(grouped.orders.map(o=>[o.title,o.status]),[['方便面','待收货'],['鼠标','运输中']]);
+const dated = await read(list,{rawData:{orders:[
+  {order_sn:'261229-123456',order_time:1680000000,shipping_time:1680001000,status_desc:'待评价'},
+  {orderSn:'261229-123457',createTime:1690000000000}
+]}});
+assert.equal(dated.orders[0].orderTime,'1680001000');
+assert.equal(dated.orders[1].orderTime,'1690000000000');
+const returning = await read(detail,{rawData:{store:{shipping:{
+  trackingNumber:'SF123456789',isReturnPackage:true,pickup_status_desc:'等待快递员上门取件'
+}}}});
+assert.ok(returning.shippingSignals.includes('RETURN'));
+assert.ok(returning.shippingSignals.includes('等待快递员上门取件'));
 const corrected = await read(list,{rawData:{orders:[
   {order_sn:'261229-123456',tracking_number:'--',order_status_prompt:'已取消'},
   {order_sn:'261229-123456',tracking_number:' SF123456789 '}
@@ -49,6 +60,9 @@ const nested = await read(detail,{rawData:{store:{}},__INITIAL_STATE__:{page:{
 }}});
 assert.equal(nested.mailNo,'ST123456789');
 assert.equal(nested.tracks[0].time,'1798500000');
+const doorstep = await read(detail,{rawData:{store:{shipping:{trackingNumber:'SF123456789',
+  traces:[],traceList:[{timestamp:1799999000,displayTime:'今天 16:36',content:'已由【门口】签收'}]}}}});
+assert.deepEqual(doorstep.tracks,[{time:'1799999000',text:'已由【门口】签收'}]);
 const page = Array.from({length:20},(_,i)=>({order_sn:'261229-'+(200000+i),offset:'cursor'+i}));
 let calls=0;
 const paged=await read(list,{__NEXT_DATA__:{props:{pageProps:{initialState:{orders:page}}}}},'','/orders.html',[],(url,opts)=>{
