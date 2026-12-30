@@ -7,7 +7,7 @@ import WebKit
 
 fileprivate struct PddDetectedOrder: Codable {
     var shipped: Bool {
-        status.contains("待收货") || status.contains("运输中") || status.contains("已发货")
+        ["待收货", "运输中", "已发货", "派送中", "待取件", "待自提", "配送中"].contains(where: status.contains)
     }
     var orderSn: String
     var trackingNumber: String
@@ -267,7 +267,14 @@ private struct PddOrdersWebView: UIViewRepresentable {
                     self.conclude(.failure("拼多多网页登录可能失效，请重新授权"))
                     return
                 }
+                // Keep terminal rows with an exact waybill for reconciliation only.
+                let terminal = decoded.orders.filter {
+                    ShipmentImport.cancelledWaybill($0.status) || ShipmentImport.reverseShipment($0.status)
+                }
+                let excluded = Set(terminal.map { $0.orderSn })
                 let filtered = decoded.orders.filter {
+                    !excluded.contains($0.orderSn) &&
+                    !["待付款", "等待付款", "未支付", "待分享", "待成团", "拼团中", "待使用", "待发货", "售后中", "退款中"].contains($0.status) &&
                     !$0.orderSn.isEmpty &&
                     !$0.status.contains("已关闭") &&
                     !$0.status.contains("退款成功") && !$0.status.contains("已退款") &&
@@ -277,6 +284,13 @@ private struct PddOrdersWebView: UIViewRepresentable {
                 self.onProgress("购物订单列表：识别 \(decoded.orders.count) 笔，筛选后 \(filtered.count) 笔，已发货或待收货 \(filtered.filter { $0.shipped }.count) 笔")
                 if decoded.partial {
                     ParcelRunLog.record("拼多多", "后续订单页未读取完整，保留已发现的订单")
+                }
+                for order in terminal where SyncJSON.isMail(order.trackingNumber) {
+                    self.capture(order)
+                }
+                if filtered.isEmpty && !self.enriched.isEmpty {
+                    self.conclude(.success(self.enriched, decoded.orders.count))
+                    return
                 }
                 if filtered.isEmpty {
                     // The H5 order list often renders after didFinish.
@@ -377,7 +391,11 @@ private struct PddOrdersWebView: UIViewRepresentable {
                     p.company = detail.company
                     p.pickupCode = detail.pickupCode
                     p.station = detail.station
-                    p.latest = detail.latest.isEmpty ? nil : detail.latest
+                    if detail.shippingSignals.contains(where: ShipmentImport.reverseShipment) {
+                        p.latest = "退货物流"
+                    } else {
+                        p.latest = detail.latest.isEmpty ? nil : detail.latest
+                    }
                     p.tracks = detail.tracks
                 }
                 if p.trackingNumber.range(of: #"^[A-Za-z0-9-]{8,40}$"#, options: .regularExpression) != nil ||
@@ -413,6 +431,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
             let pickupCode: String
             let station: String
             let latest: String
+            let shippingSignals: [String]
             let tracks: [TrackNode]
         }
 
@@ -453,7 +472,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
           function add(sn,track,title,status){
             sn=String(sn||'');if(!/^\d{6,}-?\d{6,}$/.test(sn))return;
             var v=found[sn]||{orderSn:sn,trackingNumber:'',title:'',status:''};
-            if(track&&!v.trackingNumber)v.trackingNumber=String(track);
+            if(track&&!v.trackingNumber&&/^[A-Za-z0-9-]{8,40}$/.test(String(track).trim()))v.trackingNumber=String(track).trim();
             if(title&&!v.title)v.title=String(title).slice(0,120);
             if(status&&!v.status)v.status=String(status).slice(0,100);
             found[sn]=v;
@@ -572,6 +591,11 @@ private struct PddOrdersWebView: UIViewRepresentable {
             pickupCode:string(cabinet.code||''),
             station:string(cabinet.companyName||cabinet.address||''),
             latest:latest,
+            shippingSignals:[sh.shippingStatusDesc,sh.shipping_status_desc,sh.statusDesc,sh.status_desc,
+              sh.shippingType,sh.shipping_type,sh.packageType,sh.package_type,sh.logisticsType,sh.logistics_type,
+              forecast.traceStatusDesc,forecast.trace_status_desc,forecast.orderDetailStatusDesc,forecast.order_detail_status_desc,
+              [sh.isReturn,sh.is_return,sh.isReturnShipping,sh.is_return_shipping,sh.isReverse,sh.is_reverse]
+                .some(function(flag){return /^(1|true)$/i.test(string(flag))})?'RETURN':''].filter(function(x){return typeof x==='string'&&x}),
             tracks:rows
           });
         })()

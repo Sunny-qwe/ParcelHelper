@@ -74,6 +74,17 @@ enum SyncJSON {
         return (8...40).contains(s.count) &&
                s.range(of: #"^[A-Za-z0-9-]+$"#, options: .regularExpression) != nil
     }
+    static func cainiaoPickup(station: [String: Any], feature: [String: Any]) -> String {
+        for key in ["authCode", "auth_code", "showPickupCode", "show_pickup_code", "pickUpCode", "pickupCode"] {
+            let code = pickup(str(station[key]))
+            if !code.isEmpty { return code }
+        }
+        for key in ["stationOrderPickUpCode", "station_order_pick_up_code"] {
+            let code = pickup(str(feature[key]))
+            if !code.isEmpty { return code }
+        }
+        return ""
+    }
     static func pickup(_ raw: String) -> String {
         let t = raw.replacingOccurrences(of: "取件码", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -308,7 +319,7 @@ enum SyncJSON {
             throw NativeSyncError.unavailable("该平台尚未完成 Swift 原生查询适配")
         }
         if id == "pdd" && !PddAccountProtection.webAccessAllowed {
-            throw NativeSyncError.unavailable("拼多多同步已暂停，以保护官方 App 的登录状态。可在拼多多账号详情手动开启。")
+            throw NativeSyncError.unavailable("拼多多包裹同步已暂停，可在账号授权页开启。")
         }
         let selected = accountID ?? ParcelAccounts.activeID(for: id)
         let generation = ParcelAccounts.syncGeneration(selected)
@@ -494,6 +505,8 @@ enum SyncJSON {
         let store = ParcelStore.shared
         var changed = 0
         var newArrivalNotifications = 0
+        // A later duplicate from the same batch must not recreate a rejected waybill.
+        var excludedWaybills = Set<String>()
         var notificationChanges: [(Parcel?, Parcel)] = []
         var pendingWrites: [Parcel] = []
         guard !rows.isEmpty else { return 0 }
@@ -539,10 +552,24 @@ enum SyncJSON {
             let trackKind = arrivalKind(newestTrack)
             let kind = trackKind == "picked" ? "picked" : (trackKind == "arrived" ? "arrived" : arrivalKind(currentStatus))
             let wasArrived = row.arrived || (!code.isEmpty && codeKey(code) != codeKey(mail)) || kind == "arrived" || trackingStatus == .pending
-            let closure = ["已取消", "退款成功", "已关闭", "退货成功"].first {
-                row.latest.contains($0) || row.orderStatus.contains($0)
+            let signals = [row.latest, newestTrack, row.orderStatus]
+            let cancelled = (row.source == "cainiao" || row.source == "pdd") &&
+                signals.contains(where: ShipmentImport.cancelledWaybill)
+            let reverse = row.source == "pdd" && (row.summaryStatus == .returned ||
+                newestNode?.status == .returned || signals.contains(where: ShipmentImport.reverseShipment))
+            let closure: String?
+            if cancelled { closure = "已取消" }
+            else if reverse { closure = "退货物流" }
+            else {
+                closure = ["已取消", "退款成功", "已关闭", "退货成功"].first { marker in
+                    [row.latest, row.orderStatus].contains { text in
+                        if marker == "已取消" && (row.source == "cainiao" || row.source == "pdd") { return false }
+                        return text.contains(marker)
+                    }
+                }
             }
             let normalizedMail = SyncJSON.isMail(mail) ? mail : ""
+            if excludedWaybills.contains(normalizedMail) { continue }
             let byMail = normalizedMail.isEmpty ? nil : mailIndex[normalizedMail].map { working[$0] }
             let byOrder = byMail != nil || orderKey.isEmpty ? nil : working.first {
                 $0.allOrderIDs.contains(orderKey) &&
@@ -564,8 +591,18 @@ enum SyncJSON {
             } : nil
             let previous = byMail ?? byOrder ?? priorStation ?? byCode
             if let closure {
-                if var existing = previous, !existing.isDone, !existing.isSigned, existing.closed != closure {
+                if cancelled || reverse {
+                    // Compare real event times, never the local refresh time.
+                    if let existing = byMail ?? byOrder ?? priorStation,
+                       let known = TrackMerge.latest(existing.trackNodes).flatMap({ TrackMerge.date($0.time) }),
+                       let incoming = row.providerEvent ?? newestNode.flatMap({ TrackMerge.date($0.time) }),
+                       incoming < known { continue }
+                    if !normalizedMail.isEmpty { excludedWaybills.insert(normalizedMail) }
+                }
+                // Pickup codes are reused. Never close a parcel solely on a code match.
+                if var existing = byMail ?? byOrder ?? priorStation, !existing.isDone, !existing.isSigned, existing.closed != closure {
                     existing.closed = closure
+                    notificationChanges.removeAll { $0.1.uuid == existing.uuid }
                     SyncProgress.shared.changed(existing.uuid, new: false)
                     pendingWrites.append(existing)
                     if let index = working.firstIndex(where: { $0.uuid == existing.uuid }) { working[index] = existing }
@@ -575,6 +612,8 @@ enum SyncJSON {
                 }
                 continue
             }
+            // A stale active snapshot should not restore a pickup alert for a closed parcel.
+            if let reason = previous?.closed, !reason.isEmpty { continue }
             // Do not create records from completed historical orders.
             // Existing records still receive completed/signed tracking updates.
             let finishedOrder = ShipmentImport.finishedOrder(row.orderStatus)
@@ -625,7 +664,7 @@ enum SyncJSON {
             if priorSource == nil || priorSource?.isEmpty == true ||
                 (shoppingOrder && (isAggregator(priorSource) || stationOnly || orderFeed)) {
                 p.source = row.source
-                let names = ["douyin": "抖音商城", "mistore": "小米商城", "pdd": "拼多多", "cainiao": "菜鸟", "taobao": "淘宝",
+                let names = ["douyin": "抖音商城", "vmall": "华为商城", "mistore": "小米商城", "pdd": "拼多多", "cainiao": "菜鸟", "taobao": "淘宝",
                              "jd": "京东", "fengchao": "丰巢", "mi": "小米"]
                 p.srcApp = SourceApp(id: row.source, name: names[row.source] ?? row.source)
             }

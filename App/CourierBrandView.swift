@@ -87,8 +87,8 @@ struct CourierBrandView: View {
             .frame(width: size, height: size)
             .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
 
-            if source == "douyin" {
-                Image("brand_douyin")
+            if source == "douyin" || source == "vmall" {
+                Image(source == "vmall" ? "brand_vmall" : "brand_douyin")
                     .resizable()
                     .interpolation(.high)
                     .scaledToFit()

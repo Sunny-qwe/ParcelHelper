@@ -161,14 +161,17 @@ import CryptoKit
                 }
                 parcel.title = SyncJSON.first(feature, ["recommendPackageTitle", "recommend_package_title"])
                 if parcel.title.isEmpty { parcel.title = SyncJSON.first(firstItem, ["itemTitle", "item_title"]) }
-                parcel.station = SyncJSON.first(station, ["pointName", "point_name", "stationName", "name"])
-                parcel.code = SyncJSON.pickup(SyncJSON.first(station, ["authCode", "auth_code", "showPickupCode", "pickUpCode", "pickupCode"]))
-                if parcel.code.isEmpty {
-                    parcel.code = SyncJSON.pickup(SyncJSON.first(feature, ["stationOrderPickUpCode", "station_order_pick_up_code"]))
-                }
+                parcel.station = SyncJSON.first(station, ["pointName", "point_name", "stationName", "station_name", "name"])
+                parcel.code = SyncJSON.cainiaoPickup(station: station, feature: feature)
                 let raw = SyncJSON.first(pkg, ["logisticsStatus", "logistics_status", "packageStatus", "status"]).uppercased()
-                if ["CANCEL", "REJECT", "RETURN", "LOST"].contains(raw) { continue }
-                let label = SyncJSON.first(pkg, ["logisticsStatusDesc", "packageStatusDesc", "statusDesc",
+                parcel.providerEvent = TrackMerge.date(SyncJSON.first(pkg, ["lastLogisticTime", "last_logistic_time", "statusTime"]))
+                if cainiaoCancelled(pkg) || cainiaoCancelled(feature) {
+                    parcel.latest = "已取消"
+                    out.append(parcel)
+                    continue
+                }
+                if ["REJECT", "RETURN", "LOST"].contains(raw) { continue }
+                let label = SyncJSON.first(pkg, ["logisticsStatusDesc", "logistics_status_desc", "packageStatusDesc", "package_status_desc", "statusDesc", "status_desc",
                                                    "lastLogisticDetail", "last_logistic_detail"])
                 let status = label.isEmpty ? raw : label
                 let signed = TrackMerge.date(SyncJSON.first(pkg, ["signedDate", "signed_date", "signTime"]))
@@ -177,11 +180,10 @@ import CryptoKit
                 let atStation = !SyncJSON.first(station, ["stationId", "station_id"]).isEmpty
                 parcel.summaryStatus = ShipmentImport.cainiaoState(raw: raw, label: status, station: atStation,
                                                                   signed: signed) ?? cainiaoStatus(pkg)
-                parcel.providerEvent = TrackMerge.date(SyncJSON.first(pkg, ["lastLogisticTime", "last_logistic_time", "statusTime"]))
-                    ?? arrival ?? signed
+                parcel.providerEvent = parcel.providerEvent ?? arrival ?? signed
                 parcel.latest = raw == "AGENT_SIGN" && parcel.summaryStatus == .signed ? "已签收" : (cainiaoStatusLabel(status) ?? status)
                 // A code can survive delivery or be allocated before arrival.
-                if parcel.summaryStatus == nil && !parcel.code.isEmpty && (atStation || raw.isEmpty) {
+                if parcel.summaryStatus == nil && ((atStation && (arrival != nil || !parcel.code.isEmpty)) || (raw.isEmpty && !parcel.code.isEmpty)) {
                     parcel.summaryStatus = .pending
                 }
                 parcel.arrived = parcel.summaryStatus == .pending
@@ -197,6 +199,7 @@ import CryptoKit
         }
         let candidates = out.indices.filter { index in
             let status = out[index].latest.uppercased()
+            if status == "已取消" { return false }
             let reported = out[index].summaryStatus
             return ((reported == nil || reported == .pending) && !["已签收", "已取件"].contains(status)) ||
                 ParcelStore.shared.snapshot.parcels.contains { $0.mailNo == out[index].mailNo && !$0.isDone && !$0.isSigned }
@@ -212,7 +215,7 @@ import CryptoKit
                 if let detail = await cainiaoTrack(out[index].mailNo, accountID: accountID) {
                     if !detail.company.isEmpty { out[index].company = detail.company }
                     let listedStatus = out[index].summaryStatus
-                    let useDetail = listedStatus != .picked && (listedStatus != .signed || detail.summaryStatus == .picked)
+                    let useDetail = detail.status == "已取消" || (listedStatus != .picked && (listedStatus != .signed || detail.summaryStatus == .picked))
                     if useDetail {
                         out[index].summaryStatus = detail.summaryStatus ?? out[index].summaryStatus
                     }
@@ -227,6 +230,14 @@ import CryptoKit
             UserDefaults.standard.set((cursor + attempted) % candidates.count, forKey: key)
         }
         return out
+    }
+
+    private static func cainiaoCancelled(_ record: [String: Any]) -> Bool {
+        let fields = ["logisticsStatus", "logistics_status", "packageStatus", "package_status",
+                      "status", "latestStatus", "action", "logisticsStatusDesc", "logistics_status_desc",
+                      "packageStatusDesc", "package_status_desc", "statusDesc", "status_desc",
+                      "lastLogisticDetail", "last_logistic_detail"]
+        return fields.contains { ShipmentImport.cancelledWaybill(SyncJSON.str(record[$0])) }
     }
 
     private static func cainiaoStatus(_ record: [String: Any], trace: Bool = false) -> TrackingStatus? {
@@ -275,7 +286,7 @@ import CryptoKit
                     let found = list.compactMap { item -> TrackNode? in
                         let raw = SyncJSON.first(item, ["standerdDesc", "standardDesc",
                             "statusDesc", "desc", "content", "description", "action", "status"])
-                        let text = cainiaoStatusLabel(raw) ?? raw
+                        let text = cainiaoCancelled(item) ? "已取消" : (cainiaoStatusLabel(raw) ?? raw)
                         guard !text.isEmpty else { return nil }
                         return TrackNode(time: SyncJSON.first(item,
                             ["time", "ocurrTimeStr", "occurTimeStr", "gmtCreate", "statusTime"]),
@@ -287,6 +298,9 @@ import CryptoKit
                     }
                 }
                 if !nodes.isEmpty { break }
+            }
+            if containers.contains(where: cainiaoCancelled) {
+                return (company, nodes, "已取消", nil)
             }
             // SIGN from the official Cainiao package-detail response means
             // signed/delivered, not necessarily collected by the recipient.
@@ -318,7 +332,7 @@ import CryptoKit
             "mtop.cainiao.logisticsdetail.packages.pid.orderCode.mailNo.get",
             data: ["mailNo": mail], accountID: accountID)
         let first = primary.map(parse)
-        if let first, !first.nodes.isEmpty { return first }
+        if let first, first.status == "已取消" || !first.nodes.isEmpty { return first }
 
         var companyCode = ""
         if let cp = try? await mtop("mtop.taobao.logisticsDetailTraceQueryService.queryCpByMailNo",

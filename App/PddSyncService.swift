@@ -63,7 +63,7 @@ import WebKit
 
     static func pddJSON(_ path: String, body: [String: Any]? = nil, referer: String? = nil, accountID: String? = nil) async throws -> [String: Any] {
         guard PddAccountProtection.webAccessAllowed else {
-            throw NativeSyncError.unavailable("已关闭拼多多网页访问，以免影响官方 App 登录。")
+            throw NativeSyncError.unavailable("拼多多包裹同步已暂停，可在账号授权页开启。")
         }
         let selected = accountID ?? ParcelAccounts.activeID(for: "pdd")
         // Pinduoduo serves its H5 on both yangkeduo.com and pinduoduo.net.
@@ -153,6 +153,7 @@ import WebKit
                 p.station = station
                 p.code = normalizedCode(field(["pick_code", "pickCode", "pickup_code", "pickupCode"]))
                 p.arrived = !p.code.isEmpty
+                if pddReverse(item) || pddReverse(shipping) { p.orderStatus = "退货物流" }
                 let status = pddStatus(item)
                 p.latest = status.label
                 p.summaryStatus = status.value
@@ -235,7 +236,20 @@ import WebKit
         return output
     }
 
+    private static func pddReverse(_ row: [String: Any]) -> Bool {
+        let flags = ["is_return", "isReturn", "is_return_shipping", "isReturnShipping", "is_reverse", "isReverse"]
+        if flags.contains(where: { ["true", "1"].contains(SyncJSON.str(row[$0]).lowercased()) }) { return true }
+        let fields = ["shipping_status_desc", "shippingStatusDesc", "status_desc", "statusDesc",
+                      "package_status_desc", "packageStatusDesc", "status", "shipping_status",
+                      "shipping_type", "shippingType", "package_type", "packageType", "logistics_type", "logisticsType"]
+        let forecast = SyncJSON.dict(row["time_forecast"] ?? row["timeForecast"])
+        return fields.contains { ShipmentImport.reverseShipment(SyncJSON.str(row[$0])) } ||
+            ["traceStatusDesc", "trace_status_desc", "orderDetailStatusDesc", "order_detail_status_desc"]
+                .contains { ShipmentImport.reverseShipment(SyncJSON.str(forecast[$0])) }
+    }
+
     private static func pddStatus(_ row: [String: Any]) -> (value: TrackingStatus?, label: String) {
+        if pddReverse(row) { return (.returned, "退货物流") }
         let fields = ["shipping_status_desc", "status_desc", "package_status_desc", "status", "shipping_status"]
         for field in fields {
             let label = SyncJSON.str(row[field])

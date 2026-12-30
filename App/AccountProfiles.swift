@@ -14,7 +14,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
 
 @MainActor enum ParcelAccounts {
     private static let storageKey = "native.account.profiles.v1"
-    private static let platforms = ["taobao", "jd", "pdd", "fengchao", "mistore", "douyin"]
+    private static let platforms = ["taobao", "jd", "pdd", "fengchao", "mistore", "vmall", "douyin"]
     private static var generations: [String: Int] = [:]
     private static var unlinking = Set<String>()
     static func syncGeneration(_ accountID: String) -> Int { generations[accountID, default: 0] }
@@ -146,6 +146,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
         switch kind {
         case "taobao": domain = "taobao.com"; names = ["unb", "tracknick"]
         case "jd": domain = "jd.com"; names = ["pt_key"]
+        case "vmall": domain = "vmall.com"; names = ["euid"]
         case "mistore": domain = "mi.com"; names = ["serviceToken"]
         case "douyin": domain = "douyin.com"; names = ["sessionid"]
         case "pdd": domain = "yangkeduo.com"; names = ["PDDAccessToken"]
@@ -362,7 +363,7 @@ private struct PddOfficialPhoneManager: UIViewRepresentable {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                sectionTitle("已授权的小号")
+                sectionTitle("当前授权账号")
                 groupCard {
                     HStack(spacing: 13) {
                         Image("brand_pdd")
@@ -449,7 +450,7 @@ private struct PddOfficialPhoneManager: UIViewRepresentable {
                 .disabled(!authorized)
                 .padding(.top, 16)
 
-                Text("使用小号进入拼多多官方页面，绑定主号的收件手机号。验证码、修改备注及解绑操作均由拼多多完成。")
+                Text("可在拼多多官方页面关联其他收件手机号。验证码、修改备注及解绑操作均由拼多多完成。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 8)
@@ -539,14 +540,14 @@ private struct PddOfficialPhoneManager: UIViewRepresentable {
                     }
             }
         }
-        .alert("开启拼多多网页访问？", isPresented: $askWebConsent) {
+        .alert("开启拼多多包裹同步？", isPresented: $askWebConsent) {
             Button("开启并继续") {
                 webEnabled = true
                 officialPage = true
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("网页登录可能影响拼多多官方 App 的登录状态。手机号仍需在官方页面验证。")
+            Text("继续将恢复所有拼多多账号的包裹同步。请在官方页面完成手机号验证。")
         }
         .alert("拼多多", isPresented: Binding(
             get: { notice != nil },
@@ -583,12 +584,12 @@ private struct PddOfficialPhoneManager: UIViewRepresentable {
         authorized = await ParcelAccounts.hasSession("pdd", accountID: account.id)
         guard authorized else {
             phones = []
-            resultError = "小号登录已失效，请返回账号列表重新登录。"
+            resultError = "当前账号登录已失效，请返回账号列表重新登录。"
             return
         }
         guard webEnabled else {
             phones = []
-            resultError = "网页访问已关闭，可在下方点击绑定按钮开启。"
+            resultError = "拼多多包裹同步已暂停，可点击下方的绑定按钮开启。"
             return
         }
         do {
@@ -642,7 +643,7 @@ struct MultiAccountPage: View {
     private var brandID: String { platformID == "cainiao" ? "cainiao" : kind }
     private var title: String {
         ["taobao": "淘宝", "cainiao": "菜鸟", "jd": "京东",
-         "pdd": "拼多多", "fengchao": "丰巢", "mistore": "小米商城", "douyin": "抖音商城"][brandID] ?? kind
+         "pdd": "拼多多", "fengchao": "丰巢", "vmall": "华为商城", "mistore": "小米商城", "douyin": "抖音商城"][brandID] ?? kind
     }
     private var records: [ParcelAccountProfile] { ParcelAccounts.accounts(for: kind) }
     private var currentID: String { ParcelAccounts.activeID(for: kind) }
@@ -686,17 +687,12 @@ struct MultiAccountPage: View {
                     loginError = nil
                     let account = ParcelAccounts.prepare(kind)
                     draftAccount = account
-                    if kind == "pdd" {
-                        pendingPddAccount = account
-                        pddConsent = true
-                    } else {
-                        loginAccount = account
-                    }
+                    loginAccount = account
                 } label: {
                     HStack(spacing: 12) {
-                        Image(systemName: "plus.circle.fill")
+                        Image(systemName: kind == "pdd" ? "qrcode.viewfinder" : "plus.circle.fill")
                             .font(.system(size: 21)).foregroundStyle(.blue)
-                        Text("添加其他账号")
+                        Text(kind == "pdd" ? (visibleAccounts.isEmpty ? "登录拼多多" : "添加拼多多账号") : "添加其他账号")
                             .font(.system(size: 16, weight: .medium))
                             .foregroundStyle(.primary)
                         Spacer()
@@ -709,7 +705,7 @@ struct MultiAccountPage: View {
                                 in: RoundedRectangle(cornerRadius: 25))
                 }
                 .buttonStyle(.plain)
-                .disabled(!accountsLoaded || loginAccount != nil || pddConsent ||
+                .disabled(!accountsLoaded || loginAccount != nil ||
                           busy != nil || confirmingLoginID != nil)
                 if kind == "pdd" {
                     Button {
@@ -742,10 +738,18 @@ struct MultiAccountPage: View {
                     .disabled(!accountsLoaded || loginAccount != nil ||
                               qrLoginAccount != nil || busy != nil ||
                               confirmingLoginID != nil)
-                    Toggle("允许拼多多网页授权及同步", isOn: $pddWebEnabled)
-                        .tint(.blue)
-                    Text("小号登录后可通过拼多多官方页面绑定收件手机号。")
+                    Text("推荐扫码登录。点「一键扫码登录」后，在拼多多「扫一扫 → 相册」选取二维码并确认，再返回包裹助手。没有扫码入口时，可用官方页面的其他登录方式。")
                         .font(.footnote).foregroundStyle(.secondary)
+                    if visibleAccounts.isEmpty {
+                        Text(!PddAccountProtection.manuallyPaused
+                             ? "授权成功后将同步驿站包裹和购物订单。" : "包裹同步已暂停，登录后可手动开启。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    } else {
+                        Toggle("拼多多包裹同步", isOn: $pddWebEnabled)
+                            .tint(.blue)
+                        Text("关闭后暂停所有拼多多账号的驿站包裹和购物订单同步，保留登录状态。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                 } else if kind == "taobao" {
                     Text(brandID == "cainiao"
                         ? "菜鸟使用淘宝账号授权体系；登录页面可能显示淘宝标识。两者共用同一账号与 Cookie，但这里仅管理菜鸟同步。"
@@ -897,19 +901,6 @@ struct MultiAccountPage: View {
         } message: {
             Text("将清除该账号的登录会话和独有同步包裹。其他账号共享的包裹与手动添加的内容会保留。")
         }
-        .alert("拼多多网页登录提醒", isPresented: $pddConsent) {
-            Button("仍要登录") {
-                if let account = pendingPddAccount { loginAccount = account }
-                pendingPddAccount = nil
-                UserDefaults.standard.set(true, forKey: PddAccountProtection.key)
-            }
-            Button("取消", role: .cancel) {
-                if pendingPddAccount?.id == draftAccount?.id { draftAccount = nil }
-                pendingPddAccount = nil
-            }
-        } message: {
-            Text("网页版登录可能使同一拼多多账号在官方 App 中退出。建议用小号登录。")
-        }
         .alert("账号管理", isPresented: Binding(
             get: { notice != nil }, set: { if !$0 { notice = nil } }
         )) {
@@ -917,7 +908,6 @@ struct MultiAccountPage: View {
         } message: { Text(notice ?? "") }
     }
 
-    @State private var pendingPddAccount: ParcelAccountProfile?
 
     private func finishLogin(_ account: ParcelAccountProfile) {
         guard loginAccount?.id == account.id || qrLoginAccount?.id == account.id,
@@ -945,13 +935,17 @@ struct MultiAccountPage: View {
                 draftAccount = nil
                 notice = "账号已授权并添加，已设为默认账号。"
             }
+            if kind == "pdd" { PddAccountProtection.didAuthorize() }
             loginAccount = nil
             qrLoginAccount = nil
             await reload()
             // A verified login should fetch this account's orders immediately;
             // the normal foreground refresh interval may not be due yet.
-            // Reuse the existing account-specific synchronization path so
-            // Cainiao and Taobao remain distinct and PDD protection is respected.
+            // Keep Cainiao and Taobao distinct and respect a manual sync pause.
+            if kind == "pdd" && !PddAccountProtection.webAccessAllowed {
+                notice = "拼多多已授权，包裹同步仍处于暂停状态。可在账号页开启。"
+                return
+            }
             await syncAccount(account)
         }
     }
@@ -995,15 +989,10 @@ struct MultiAccountPage: View {
             Divider()
             HStack(spacing: 10) {
                 Button {
-                    if kind == "pdd" {
-                        pendingPddAccount = account
-                        pddConsent = true
-                    } else {
-                        if kind == "taobao" || ShopOrderReader.supports(kind) {
-                            ParcelAccounts.invalidateSync(account.id)
-                        }
-                        loginAccount = account
+                    if kind == "taobao" || ShopOrderReader.supports(kind) {
+                        ParcelAccounts.invalidateSync(account.id)
                     }
+                    loginAccount = account
                 } label: {
                     Label(validAccounts.contains(account.id) ? "重新登录" : "登录",
                           systemImage: "person.crop.circle")
@@ -1016,7 +1005,7 @@ struct MultiAccountPage: View {
                           systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(busy != nil || !validAccounts.contains(account.id))
+                .disabled(busy != nil || !validAccounts.contains(account.id) || (kind == "pdd" && !pddWebEnabled))
                 Spacer(minLength: 0)
                 Menu {
                     if account.id != currentID && validAccounts.contains(account.id) {

@@ -45,6 +45,9 @@ enum ParcelRunLog {
 @main struct ShipmentMergeTests {
     @MainActor static func main() async throws {
         typealias Sync = NativeParcelSync
+        precondition(SyncJSON.cainiaoPickup(station: ["authCode": "need_sms", "show_pickup_code": "12-34"], feature: [:]) == "12-34")
+        precondition(SyncJSON.cainiaoPickup(station: ["authCode": "0"], feature: ["stationOrderPickUpCode": "false", "station_order_pick_up_code": "56-78"]) == "56-78")
+        precondition(SyncJSON.cainiaoPickup(station: ["auth_code": "-1"], feature: [:]).isEmpty)
         let store = ParcelStore.shared
         let now = String(Int(Date().timeIntervalSince1970))
         let mail = "SF123456789"
@@ -122,6 +125,60 @@ enum ParcelRunLog {
         Sync.item["pickup_status"] = 1
         let inactive = try await Sync.pddPackages(accountID: "friend")
         precondition(inactive.isEmpty)
+        store.snapshot = Snapshot()
+        var cn = NativeSyncParcel(source: "cainiao")
+        cn.accountID = "shop"
+        cn.mailNo = mail
+        cn.latest = "运输中"
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels.first?.isTransit == true)
+        cn.tracks = [TrackNode(time: now, text: "您的运单已取消")]
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels.first?.closed == "已取消")
+        store.snapshot = Snapshot()
+        cn.latest = "CANCELLED"
+        cn.tracks = []
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels.isEmpty)
+        var cancelledOrder = cn
+        cancelledOrder.source = "pdd"
+        cancelledOrder.accountID = "buyer"
+        cancelledOrder.orderID = "261229-123456"
+        Sync.merge([cancelledOrder])
+        precondition(store.snapshot.parcels.isEmpty)
+        var active = cn
+        active.latest = "运输中"
+        active.tracks = [TrackNode(time: now, text: "运输中")]
+        Sync.merge([cn, active])
+        precondition(store.snapshot.parcels.isEmpty)
+        Sync.merge([active, cn])
+        precondition(store.snapshot.parcels.first?.closed == "已取消")
+        Sync.merge([active])
+        precondition(store.snapshot.parcels.first?.closed == "已取消")
+        store.snapshot = Snapshot()
+        Sync.merge([active])
+        var staleCancellation = cn
+        staleCancellation.providerEvent = Date(timeIntervalSince1970: Double(now)! - 3600)
+        Sync.merge([staleCancellation])
+        precondition(store.snapshot.parcels.first?.isTransit == true)
+        store.snapshot = Snapshot()
+        precondition(!ShipmentImport.cancelledWaybill("退货申请已取消"))
+        precondition(!ShipmentImport.reverseShipment("七天无理由退货"))
+        precondition(!ShipmentImport.reverseShipment("退货已取消"))
+        Sync.item = ["tracking_number": mail, "pick_code": "12-34", "is_return": 1]
+        Sync.response = [:]
+        let reverseRows = try await Sync.pddPackages(accountID: "friend")
+        precondition(reverseRows.count == 1)
+        Sync.merge(reverseRows)
+        precondition(store.snapshot.parcels.isEmpty)
+        Sync.merge(detailCode)
+        precondition(store.snapshot.parcels.first?.isPending == true)
+        var otherWaybill = reverseRows[0]
+        otherWaybill.mailNo = "SF9988776655"
+        Sync.merge([otherWaybill])
+        precondition(store.snapshot.parcels.first?.isPending == true)
+        Sync.merge(reverseRows)
+        precondition(store.snapshot.parcels.first?.closed == "退货物流")
         print("PASS: cross-platform merge, buyer priority, station references and waybill isolation")
     }
 }

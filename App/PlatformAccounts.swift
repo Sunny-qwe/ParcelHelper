@@ -78,11 +78,19 @@ import UIKit
     }
 }
 
-// Explicit opt-in: the H5 login can invalidate the official Pinduoduo App session.
-// Merely hiding the official-app deep link cannot prevent server-side logout.
 @MainActor enum PddAccountProtection {
     static let key = "native.pdd.webAccessAllowed"
     static var webAccessAllowed: Bool { UserDefaults.standard.bool(forKey: key) }
+    static var manuallyPaused: Bool {
+        guard let bundle = Bundle.main.bundleIdentifier else { return !webAccessAllowed }
+        return UserDefaults.standard.persistentDomain(forName: bundle)?[key] != nil && !webAccessAllowed
+    }
+
+    // Enable only after verified login. Preserve an explicit pause across reauthorization.
+    static func didAuthorize() {
+        guard !manuallyPaused && !webAccessAllowed else { return }
+        UserDefaults.standard.set(true, forKey: key)
+    }
 }
 
 struct PlatformWebsite: Identifiable {
@@ -100,9 +108,10 @@ enum PlatformCatalog {
         .init(id: "taobao", title: "淘宝", login: URL(string: "https://login.taobao.com/member/login.jhtml"), validCookie: "unb", domain: "taobao.com", note: "网页登录", home: URL(string: "https://www.taobao.com/") ),
         .init(id: "cainiao", title: "菜鸟", login: URL(string: "https://login.taobao.com/member/login.jhtml"), validCookie: "unb", domain: "taobao.com", note: "网页登录", home: URL(string: "https://www.cainiao.com/") ),
         .init(id: "jd", title: "京东", login: URL(string: "https://plogin.m.jd.com/login/login?appid=100&returnurl=https%3A%2F%2Ftrade.m.jd.com%2Forder%2Forderlist_jdm.shtml"), validCookie: "pt_key", domain: "jd.com", note: "网页登录", home: URL(string: "https://m.jd.com/") ),
-        .init(id: "pdd", title: "拼多多", login: URL(string: "https://mobile.yangkeduo.com/login.html"), validCookie: "PDDAccessToken", domain: "yangkeduo.com", note: "网页登录", home: URL(string: "https://mobile.yangkeduo.com/") ),
+        .init(id: "pdd", title: "拼多多", login: URL(string: "https://mobile.yangkeduo.com/login.html"), validCookie: "PDDAccessToken", domain: "yangkeduo.com", note: "支持扫码登录", home: URL(string: "https://mobile.yangkeduo.com/") ),
         .init(id: "fengchao", title: "丰巢", login: nil, validCookie: nil, domain: nil, note: "平台入口", home: URL(string: "https://www.fcbox.com/") ),
         .init(id: "mi", title: "小米快递聚合", login: nil, validCookie: nil, domain: nil, note: "平台入口", home: URL(string: "https://www.mi.com/") ),
+        .init(id: "vmall", title: "华为商城", login: URL(string: "https://m.vmall.com/member/order"), validCookie: "euid", domain: "vmall.com", note: "购物订单", home: URL(string: "https://m.vmall.com/") ),
         .init(id: "mistore", title: "小米商城", login: URL(string: "https://m.mi.com/order/list"), validCookie: "serviceToken", domain: "mi.com", note: "购物订单", home: URL(string: "https://m.mi.com/") ),
         .init(id: "douyin", title: "抖音商城", login: URL(string: "https://www.douyin.com/login_page?service=https%3A%2F%2Fwww.douyin.com%2F"), validCookie: "sessionid", domain: "douyin.com", note: "购物订单", home: URL(string: "https://www.douyin.com/") ),
         .init(id: "kdniao", title: "快递鸟", login: nil, validCookie: nil, domain: nil, note: "查询服务", home: URL(string: "https://www.kdniao.com/") ),
@@ -236,7 +245,6 @@ struct PlatformAccountsPage: View {
     @State private var lastGlobalSync = UserDefaults.standard.double(forKey: "native.account.lastSync")
     @State private var refreshVersion = 0
     @State private var loginSyncBusy = false
-    @State private var showPddLoginWarning = false
     @AppStorage("native.track.publicFallback.enabled") private var publicFallbackEnabled = false
     @AppStorage(NativeTracking.publicTLSIssueKey) private var publicTLSIssue = ""
 
@@ -380,7 +388,8 @@ struct PlatformAccountsPage: View {
                 }
                 if await PlatformSession.isLoggedIn(platform) {
                     if platform.id == "pdd" {
-                        notice = "拼多多已授权，可在账号详情手动同步订单。"
+                        PddAccountProtection.didAuthorize()
+                        notice = PddAccountProtection.webAccessAllowed ? "拼多多已授权，可在账号页同步包裹。" : "拼多多已授权，包裹同步仍处于暂停状态。"
                     } else if platform.id == "taobao" || platform.id == "jd" {
                         let started = await NativeWebAutoSync.shared.request(platform.id, force: true)
                         notice = started
@@ -417,18 +426,6 @@ struct PlatformAccountsPage: View {
                         }
                 }
             }
-        }
-        .alert("拼多多授权提醒", isPresented: $showPddLoginWarning) {
-            Button("仍要网页登录") {
-                UserDefaults.standard.set(true, forKey: PddAccountProtection.key)
-                if let pdd = PlatformCatalog.rows.first(where: { $0.id == "pdd" }) {
-                    finishedLogin = pdd
-                    loginTarget = pdd
-                }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("仅在拼多多官方页面提供扫码入口时支持扫码辅助。网页登录可能使官方 App 退出，双端共存取决于平台。")
         }
         .alert(
             "确认解除授权？",
@@ -490,7 +487,7 @@ struct PlatformAccountsPage: View {
         case "fengchao", "pdd", "taobao", "jd", "cainiao":
             MultiAccountPage(platformID: platform.id)
         case "mi": XiaomiAccountPage()
-        case "douyin", "mistore": MultiAccountPage(platformID: platform.id)
+        case "douyin", "vmall", "mistore": MultiAccountPage(platformID: platform.id)
         case "kdniao": CourierSettings()
         case "kuaidi100": Kuaidi100Settings()
         default: PlatformAccountDetail(platform: platform)
@@ -500,7 +497,6 @@ struct PlatformAccountsPage: View {
         switch platform.id {
         case "fengchao": showFengchao = true
         case "mi": showXiaomi = true
-        case "pdd": showPddLoginWarning = true
         default:
             guard platform.login != nil else {
                 notice = "此平台暂不支持在线授权"
@@ -525,7 +521,7 @@ struct PlatformAccountsPage: View {
             return NativeTracking.isKuaidi100Configured ? "API 已配置" : "未配置"
         }
         guard authorized else { return "未授权" }
-        if ["taobao", "cainiao", "jd", "pdd", "fengchao", "douyin", "mistore"].contains(platform.id) {
+        if ["taobao", "cainiao", "jd", "pdd", "fengchao", "douyin", "vmall", "mistore"].contains(platform.id) {
             return "已授权 \(accountCounts[platform.id] ?? 1) 个账号"
         }
         let date = UserDefaults.standard.double(forKey: "native.sync.success." + platform.id)
@@ -540,7 +536,7 @@ struct PlatformAccountsPage: View {
         var values: Set<String> = []
         var counts: [String: Int] = [:]
         for platform in PlatformCatalog.rows {
-            if ["taobao", "cainiao", "jd", "pdd", "fengchao", "douyin", "mistore"].contains(platform.id) {
+            if ["taobao", "cainiao", "jd", "pdd", "fengchao", "douyin", "vmall", "mistore"].contains(platform.id) {
                 let found = await ParcelAccounts.authorizedAccounts(for: platform.id)
                 counts[platform.id] = found.count
                 if !found.isEmpty { values.insert(platform.id) }
@@ -569,7 +565,6 @@ private struct PlatformAccountDetail: View {
     let platform: PlatformWebsite
     @State private var authorized = false
     @State private var loginPresented = false
-    @State private var showPddLoginWarning = false
     @AppStorage("native.pdd.webAccessAllowed") private var pddWebAccessAllowed = false
     @State private var showRevokeConfirmation = false
     @State private var isSyncing = false
@@ -606,11 +601,11 @@ private struct PlatformAccountDetail: View {
                         .padding(.top, 10).padding(.horizontal, 15)
                 }
                 if platform.id == "pdd" {
-                    textHeader("官方 App 登录保护")
+                    textHeader("同步设置")
                     card {
-                        Toggle("允许拼多多网页授权及同步", isOn: $pddWebAccessAllowed)
+                        Toggle("拼多多包裹同步", isOn: $pddWebAccessAllowed)
                             .tint(blue)
-                        Text("默认关闭；开启网页登录可能导致官方拼多多 App 退出。")
+                        Text("关闭后暂停所有拼多多账号的驿站包裹和购物订单同步，保留登录状态。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -711,7 +706,8 @@ private struct PlatformAccountDetail: View {
                 if authorized {
                     switch platform.id {
                     case "pdd":
-                        resultNotice = "拼多多已授权，可手动同步订单。"
+                        PddAccountProtection.didAuthorize()
+                        resultNotice = PddAccountProtection.webAccessAllowed ? "拼多多已授权，可同步包裹。" : "拼多多已授权，包裹同步仍处于暂停状态。"
                     case "taobao", "jd":
                         let queued = await NativeWebAutoSync.shared.request(platform.id, force: true)
                         resultNotice = queued
@@ -768,15 +764,6 @@ private struct PlatformAccountDetail: View {
                 }
             }
         }
-        .alert("拼多多授权提醒", isPresented: $showPddLoginWarning) {
-            Button("仍要网页登录") {
-                pddWebAccessAllowed = true
-                loginPresented = true
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("仅在拼多多官方页面提供扫码入口时支持扫码辅助。网页登录可能使官方 App 退出，双端共存取决于平台。")
-        }
         .alert("解除 " + platform.title + " 授权？",
                isPresented: $showRevokeConfirmation) {
             Button("解除授权", role: .destructive) {
@@ -814,7 +801,6 @@ private struct PlatformAccountDetail: View {
                 Spacer(minLength: 4)
                 Button {
                     if authorized { showRevokeConfirmation = true }
-                    else if platform.id == "pdd" { showPddLoginWarning = true }
                     else { loginPresented = true }
                 } label: {
                     Text(authorized ? "解除授权" : "授权")
@@ -867,7 +853,7 @@ private struct PlatformAccountDetail: View {
     private func syncNow() {
         guard authorized && !isSyncing else { return }
         if platform.id == "pdd" && !pddWebAccessAllowed {
-            resultNotice = "为保护拼多多官方 App 登录状态，已暂停网页同步。若接受可能挤号的风险，可在上方手动开启。"
+            resultNotice = "拼多多包裹同步已暂停，请先打开上方的同步开关。"
             return
         }
         if platform.id == "taobao" || platform.id == "jd" || platform.id == "pdd" {
@@ -958,7 +944,7 @@ struct PlatformWebLogin: UIViewRepresentable {
             status.textColor = .secondaryLabel
             status.textAlignment = .center
             status.numberOfLines = 0
-            status.text = "仅使用官方网页显示的登录二维码；保存后到拼多多扫一扫 → 相册确认。"
+            status.text = "点按后将官方登录二维码保存到相册并打开拼多多。请在「扫一扫 → 相册」选择二维码并确认登录。"
             let bar = UIStackView(arrangedSubviews: [button, status])
             bar.axis = .vertical
             bar.spacing = 6

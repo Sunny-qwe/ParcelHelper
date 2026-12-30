@@ -65,7 +65,7 @@ private struct WebShipment: Decodable {
 }
 @MainActor final class NativeWebAutoSync: ObservableObject {
     static let shared = NativeWebAutoSync()
-    static let platforms = ["jd", "taobao", "pdd", "mistore", "douyin"]
+    static let platforms = ["jd", "taobao", "pdd", "mistore", "vmall", "douyin"]
     @Published private(set) var activePlatform: String?
     @Published private(set) var activeAccountID: String?
     @Published private(set) var sequence = 0
@@ -180,7 +180,7 @@ private struct WebShipment: Decodable {
 
         // Never start hidden PDD or a user-disabled Taobao source.
         if platform == "pdd" && !PddAccountProtection.webAccessAllowed {
-            queueDecisions[job] = "拼多多网页访问未开启"
+            queueDecisions[job] = "拼多多包裹同步已暂停"
             return false
         }
         if platform == "taobao" &&
