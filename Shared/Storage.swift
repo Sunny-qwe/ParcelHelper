@@ -36,7 +36,7 @@ import WidgetKit
     private static func keys(mail: String, order: String, source: String,
                              code: String = "", station: String = "") -> [String] {
         var result: [String] = []
-        let validMail = normalized(mail)
+        let validMail = Parcel.waybill(mail)
         if validMail.range(of: #"^[A-Z0-9-]{8,40}$"#, options: .regularExpression) != nil {
             result.append("mail:" + validMail)
         }
@@ -77,15 +77,49 @@ import WidgetKit
     /// Merge only exact carrier tracking numbers (or identical legacy order
     /// IDs without tracking numbers). Product titles are NOT unique identities.
     private static func collapseExactDuplicates(_ items: [Parcel]) -> [Parcel] {
+        // A code-only row may predate the shopping order. Reconcile it only
+        // after the same account, station order and code identify ONE waybill.
+        struct StationKey: Hashable {
+            let account: String
+            let order: String
+            let code: String
+        }
+        func stationKeys(_ parcel: Parcel) -> [StationKey] {
+            guard let refs = parcel.pddStations, !parcel.code.isEmpty else { return [] }
+            return refs.compactMap { id, ref in
+                guard !ref.orderSN.isEmpty else { return nil }
+                return StationKey(account: id, order: ref.orderSN, code: normalized(parcel.code))
+            }
+        }
+        var resolved: [StationKey: Set<String>] = [:]
+        if items.contains(where: { ($0.mailNo ?? "").isEmpty && $0.pddStations != nil }) {
+            for item in items where item.pddStations != nil && !(item.mailNo ?? "").isEmpty {
+                for key in stationKeys(item) { resolved[key, default: []].insert(Parcel.waybill(item.mailNo ?? "")) }
+            }
+        }
         var merged: [Parcel] = []
         var indices: [String: Int] = [:]
-        for parcel in items {
+        for var parcel in items {
+            if (parcel.mailNo ?? "").isEmpty, !resolved.isEmpty, parcel.isPending {
+                let matches = Set(stationKeys(parcel).flatMap { resolved[$0] ?? [] })
+                if matches.count == 1 { parcel.mailNo = matches.first }
+            }
             let source = parcel.source ?? parcel.srcApp?.id ?? ""
             let key = Self.key(mail: parcel.mailNo ?? "", order: parcel.orderId ?? "",
                                source: source)
             guard let key else { merged.append(parcel); continue }
             if let i = indices[key] {
                 var existing = merged[i]
+                let preferOrder = (parcel.hasPddOrder && !existing.hasPddOrder) ||
+                    (existing.source == "pdd" && !existing.hasPddOrder && !parcel.allOrderIDs.isEmpty)
+                if preferOrder {
+                    existing.source = parcel.source ?? existing.source
+                    existing.srcApp = parcel.srcApp ?? existing.srcApp
+                    if let title = parcel.itemTitle, !title.isEmpty, title != "拼多多订单" { existing.itemTitle = title }
+                }
+                for (id, ref) in parcel.pddStations ?? [:] where existing.pddStations?[id] == nil {
+                    existing.addStationReference(ref, account: id)
+                }
                 if existing.userTitle == nil { existing.userTitle = parcel.userTitle }
                 if existing.itemTitle == nil || existing.itemTitle == "拼多多订单" {
                     if let title = parcel.itemTitle, !title.isEmpty { existing.itemTitle = title }
@@ -99,7 +133,9 @@ import WidgetKit
                 let orders = Array(Set(existing.allOrderIDs + parcel.allOrderIDs)).sorted()
                 existing.linkedOrderIDs = orders.isEmpty ? nil : orders
                 if parcel.retainedLocally == true { existing.retainedLocally = true }
-                if existing.code.isEmpty { existing.code = parcel.code }
+                if existing.displayCode.isEmpty && !parcel.displayCode.isEmpty {
+                    existing.code = parcel.code
+                }
                 if existing.courierStationName.isEmpty { existing.courierStationName = parcel.courierStationName }
                 if existing.courierStationUuid.isEmpty { existing.courierStationUuid = parcel.courierStationUuid }
                 if existing.address.isEmpty { existing.address = parcel.address }
@@ -107,7 +143,7 @@ import WidgetKit
                     if !existing.codes.contains(code) { existing.codes.append(code) }
                 }
                 TrackMerge.apply(to: &existing, nodes: parcel.trackNodes,
-                                 summary: parcel.trackLatest ?? "")
+                                 summary: parcel.trackLatest ?? "", summaryStatus: parcel.trackSummaryStatus, preferIncomingOnTie: preferOrder)
                 existing.trackUpdatedAt = max(existing.trackUpdatedAt ?? 0, parcel.trackUpdatedAt ?? 0)
                 if parcel.pickedByUser || parcel.isDone && !existing.isDone {
                     existing.status = 2
@@ -138,11 +174,10 @@ import WidgetKit
         url = localFile
         let data = try? Data(contentsOf: localFile)
         let backup = localFile.appendingPathExtension("backup")
-        let recovered = (try? Data(contentsOf: backup)).flatMap {
-            try? JSONDecoder().decode(Snapshot.self, from: $0)
-        }
         let primary = data.flatMap { try? JSONDecoder().decode(Snapshot.self, from: $0) }
-        snapshot = primary ?? recovered ?? Snapshot()
+        snapshot = primary ?? (try? Data(contentsOf: backup)).flatMap {
+            try? JSONDecoder().decode(Snapshot.self, from: $0)
+        } ?? Snapshot()
         if primary == nil, let data {
             // Preserve corrupt bytes for recovery, never replace a good backup.
             try? data.write(to: localFile.appendingPathExtension("damaged"), options: .atomic)
@@ -152,10 +187,34 @@ import WidgetKit
         if discoverStations() { persist() }
     }
     func homeWidgetSnapshot() -> HomeWidgetSnapshot {
-        let pending = snapshot.parcels.filter { $0.type == "delivery" && $0.isPending }
-            .sorted { ($0.trackUpdatedAt ?? $0.createdAt) > ($1.trackUpdatedAt ?? $1.createdAt) }
-        let transit = snapshot.parcels.filter { $0.type == "delivery" && $0.isTransit }
-            .sorted { ($0.trackUpdatedAt ?? $0.createdAt) > ($1.trackUpdatedAt ?? $1.createdAt) }
+        Self.makeWidgetSnapshot(snapshot, lastSync: UserDefaults.standard.double(forKey: "native.home.lastRefresh"))
+    }
+
+    // A successful read with no parcel changes only needs to publish freshness.
+    func publishWidgetTimestamp() {
+        let current = snapshot
+        let lastSync = UserDefaults.standard.double(forKey: "native.home.lastRefresh")
+        persistenceQueue.async {
+            let widget = Self.makeWidgetSnapshot(current, lastSync: lastSync)
+            let result = HomeWidgetSharedStore.writeWithChange(widget)
+            if result.saved && result.changed {
+                WidgetCenter.shared.reloadTimelines(ofKind: HomeWidgetSharedStore.kind)
+            }
+        }
+    }
+
+    nonisolated private static func makeWidgetSnapshot(_ snapshot: Snapshot, lastSync: Double) -> HomeWidgetSnapshot {
+        var pending: [Parcel] = []
+        var transit: [Parcel] = []
+        for parcel in snapshot.parcels where parcel.type == "delivery" {
+            switch parcel.listGroup {
+            case .pending: pending.append(parcel)
+            case .transit: transit.append(parcel)
+            default: break
+            }
+        }
+        pending.sort { ($0.trackUpdatedAt ?? $0.createdAt) > ($1.trackUpdatedAt ?? $1.createdAt) }
+        transit.sort { ($0.trackUpdatedAt ?? $0.createdAt) > ($1.trackUpdatedAt ?? $1.createdAt) }
         func row(_ parcel: Parcel) -> HomeWidgetParcel {
             HomeWidgetParcel(
                 id: parcel.uuid, code: parcel.displayCode,
@@ -164,7 +223,6 @@ import WidgetKit
                 station: parcel.stationText, latest: parcel.currentTrackingText,
                 source: parcel.source ?? parcel.srcApp?.id ?? "")
         }
-        let lastSync = UserDefaults.standard.double(forKey: "native.home.lastRefresh")
         return HomeWidgetSnapshot(
             pending: Array(pending.prefix(10)).map(row),
             transit: Array(transit.prefix(6)).map(row),
@@ -191,7 +249,7 @@ import WidgetKit
         _ = discoverStations()
         snapshot.updatedAt = Date()
         let current = snapshot
-        let widgetSnapshot = homeWidgetSnapshot()
+        let lastSync = UserDefaults.standard.double(forKey: "native.home.lastRefresh")
         let destination = url
         let status = persistenceStatus
         persistenceQueue.async {
@@ -203,6 +261,7 @@ import WidgetKit
                 }
                 try data.write(to: destination, options: .atomic)
                 status.succeeded = true
+                let widgetSnapshot = Self.makeWidgetSnapshot(current, lastSync: lastSync)
                 let published = HomeWidgetSharedStore.writeWithChange(widgetSnapshot)
                 if published.saved {
                     HomeWidgetSharedStore.clearPicked(widgetOps)
@@ -265,13 +324,14 @@ import WidgetKit
         let body = incoming.smsContent.trimmingCharacters(in: .whitespacesAndNewlines)
         let code = Self.normalized(incoming.displayCode)
         let location = Self.normalized(incoming.courierStationName)
-        let mail = Self.normalized(incoming.mailNo ?? "")
+        let mail = Parcel.waybill(incoming.mailNo ?? "")
         let cutoff = Date().timeIntervalSince1970 * 1000 - 14 * 24 * 3600 * 1000
         let index = snapshot.parcels.firstIndex { old in
+            let oldMail = Parcel.waybill(old.mailNo ?? "")
+            if !mail.isEmpty && !oldMail.isEmpty { return oldMail == mail }
             if !body.isEmpty && old.smsContent.trimmingCharacters(in: .whitespacesAndNewlines) == body {
                 return true
             }
-            if !mail.isEmpty && Self.normalized(old.mailNo ?? "") == mail { return true }
             return old.type == "delivery" && !old.isDone &&
                 !code.isEmpty && !location.isEmpty &&
                 Self.normalized(old.displayCode) == code &&
@@ -305,7 +365,7 @@ import WidgetKit
             return false
         }
         if let index = snapshot.parcels.firstIndex(where: {
-            ($0.mailNo ?? "").caseInsensitiveCompare(mail) == .orderedSame
+            Parcel.waybill($0.mailNo ?? "") == Parcel.waybill(mail)
         }) {
             var existing = snapshot.parcels[index]
             if existing.userTitle == nil || existing.userTitle?.isEmpty == true {
@@ -330,6 +390,7 @@ import WidgetKit
             // A confirmed Douyin import retains its small source logo even
             // if a carrier/platform had previously created this shipment.
             existing.srcApp = incoming.srcApp
+            if incoming.retainedLocally == true { existing.retainedLocally = true }
             snapshot.parcels[index] = existing
             persist()
             return true
@@ -365,6 +426,8 @@ import WidgetKit
                 removed += 1
             } else {
                 parcel.linkedAccounts = others
+                parcel.pddStations?.removeValue(forKey: accountID)
+                if parcel.pddStations?.isEmpty == true { parcel.pddStations = nil }
                 let remainingOrders = parcel.allOrderIDs.filter { order in
                     !sources.contains { source in
                         let prefix = legacy ? source + ":" : source + ":" + accountID + ":"
@@ -406,11 +469,11 @@ import WidgetKit
     }
 
     func importWaybills(_ values: [String]) -> Int {
-        let existing = Set(snapshot.parcels.compactMap { $0.mailNo }.map(Self.normalized))
+        let existing = Set(snapshot.parcels.compactMap { $0.mailNo }.map(Parcel.waybill))
         var seen = existing
         var count = 0
         for raw in values {
-            let mail = Self.normalized(raw)
+            let mail = Parcel.waybill(raw)
             guard mail.range(of: #"^[A-Z0-9-]{8,40}$"#, options: .regularExpression) != nil,
                   mail.contains(where: \.isNumber), seen.insert(mail).inserted else { continue }
             var parcel = Parcel()

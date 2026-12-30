@@ -100,10 +100,11 @@ enum PlatformCatalog {
         .init(id: "taobao", title: "淘宝", login: URL(string: "https://login.taobao.com/member/login.jhtml"), validCookie: "unb", domain: "taobao.com", note: "网页登录", home: URL(string: "https://www.taobao.com/") ),
         .init(id: "cainiao", title: "菜鸟", login: URL(string: "https://login.taobao.com/member/login.jhtml"), validCookie: "unb", domain: "taobao.com", note: "网页登录", home: URL(string: "https://www.cainiao.com/") ),
         .init(id: "jd", title: "京东", login: URL(string: "https://plogin.m.jd.com/login/login?appid=100&returnurl=https%3A%2F%2Ftrade.m.jd.com%2Forder%2Forderlist_jdm.shtml"), validCookie: "pt_key", domain: "jd.com", note: "网页登录", home: URL(string: "https://m.jd.com/") ),
-        .init(id: "pdd", title: "拼多多", login: URL(string: "https://m.pinduoduo.net/mdkd/package?tab=ID_CODE"), validCookie: "PDDAccessToken", domain: "yangkeduo.com", note: "网页登录", home: URL(string: "https://mobile.yangkeduo.com/") ),
+        .init(id: "pdd", title: "拼多多", login: URL(string: "https://mobile.yangkeduo.com/login.html"), validCookie: "PDDAccessToken", domain: "yangkeduo.com", note: "网页登录", home: URL(string: "https://mobile.yangkeduo.com/") ),
         .init(id: "fengchao", title: "丰巢", login: nil, validCookie: nil, domain: nil, note: "平台入口", home: URL(string: "https://www.fcbox.com/") ),
         .init(id: "mi", title: "小米快递聚合", login: nil, validCookie: nil, domain: nil, note: "平台入口", home: URL(string: "https://www.mi.com/") ),
-        .init(id: "douyin", title: "抖音", login: nil, validCookie: nil, domain: nil, note: "手动导入", home: URL(string: "https://www.douyin.com/") ),
+        .init(id: "mistore", title: "小米商城", login: URL(string: "https://m.mi.com/order/list"), validCookie: "serviceToken", domain: "mi.com", note: "购物订单", home: URL(string: "https://m.mi.com/") ),
+        .init(id: "douyin", title: "抖音商城", login: URL(string: "https://www.douyin.com/login_page?service=https%3A%2F%2Fwww.douyin.com%2F"), validCookie: "sessionid", domain: "douyin.com", note: "购物订单", home: URL(string: "https://www.douyin.com/") ),
         .init(id: "kdniao", title: "快递鸟", login: nil, validCookie: nil, domain: nil, note: "查询服务", home: URL(string: "https://www.kdniao.com/") ),
         .init(id: "kuaidi100", title: "快递100", login: nil, validCookie: nil, domain: nil, note: "备用查询", home: URL(string: "https://www.kuaidi100.com/") ),
         .init(id: "publictracking", title: "免费物流查询", login: nil, validCookie: nil, domain: nil, note: "自选兜底", home: URL(string: "https://api.aa1.cn/doc/szx-express-tracking.html") )
@@ -195,7 +196,7 @@ struct Kuaidi100BrandMark: View {
     }
 }
 
-private struct PlatformBrandMark: View {
+struct PlatformBrandMark: View {
     let id: String
     var body: some View {
         Group {
@@ -208,7 +209,7 @@ private struct PlatformBrandMark: View {
                     .frame(width: 42, height: 42)
                     .background(Color.blue.opacity(0.10), in: Circle())
             } else {
-                Image("brand_" + id)
+                Image("brand_" + (id == "mistore" ? "mi" : id))
                     .resizable()
                     .interpolation(.high)
                     .scaledToFill()
@@ -237,6 +238,7 @@ struct PlatformAccountsPage: View {
     @State private var loginSyncBusy = false
     @State private var showPddLoginWarning = false
     @AppStorage("native.track.publicFallback.enabled") private var publicFallbackEnabled = false
+    @AppStorage(NativeTracking.publicTLSIssueKey) private var publicTLSIssue = ""
 
     private let blue = Color(red: 0.19, green: 0.49, blue: 0.96)
     private var majorPlatforms: [PlatformWebsite] {
@@ -286,7 +288,7 @@ struct PlatformAccountsPage: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("免费物流查询")
                                 .font(.system(size: 16, weight: .semibold))
-                            Text("其他来源查不到时尝试")
+                            Text(publicFallbackEnabled && !publicTLSIssue.isEmpty ? publicTLSIssue : "其他来源查不到时尝试")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 10)
@@ -488,7 +490,7 @@ struct PlatformAccountsPage: View {
         case "fengchao", "pdd", "taobao", "jd", "cainiao":
             MultiAccountPage(platformID: platform.id)
         case "mi": XiaomiAccountPage()
-        case "douyin": DouyinImportView()
+        case "douyin", "mistore": MultiAccountPage(platformID: platform.id)
         case "kdniao": CourierSettings()
         case "kuaidi100": Kuaidi100Settings()
         default: PlatformAccountDetail(platform: platform)
@@ -513,19 +515,17 @@ struct PlatformAccountsPage: View {
         case "mi": return NativeMiExpress.hasSession
         case "kdniao": return NativeTracking.isConfigured
         case "kuaidi100": return NativeTracking.isKuaidi100Configured
-        case "douyin": return false
         default: return (accountCounts[platform.id] ?? 0) > 0 ||
                        authenticated.contains(platform.id)
         }
     }
     private func detailStatus(_ platform: PlatformWebsite, authorized: Bool) -> String {
-        if platform.id == "douyin" { return "手动导入物流单号" }
         if platform.id == "kdniao" { return NativeTracking.accountStatus }
         if platform.id == "kuaidi100" {
             return NativeTracking.isKuaidi100Configured ? "API 已配置" : "未配置"
         }
         guard authorized else { return "未授权" }
-        if ["taobao", "cainiao", "jd", "pdd", "fengchao"].contains(platform.id) {
+        if ["taobao", "cainiao", "jd", "pdd", "fengchao", "douyin", "mistore"].contains(platform.id) {
             return "已授权 \(accountCounts[platform.id] ?? 1) 个账号"
         }
         let date = UserDefaults.standard.double(forKey: "native.sync.success." + platform.id)
@@ -540,7 +540,7 @@ struct PlatformAccountsPage: View {
         var values: Set<String> = []
         var counts: [String: Int] = [:]
         for platform in PlatformCatalog.rows {
-            if ["taobao", "cainiao", "jd", "pdd", "fengchao"].contains(platform.id) {
+            if ["taobao", "cainiao", "jd", "pdd", "fengchao", "douyin", "mistore"].contains(platform.id) {
                 let found = await ParcelAccounts.authorizedAccounts(for: platform.id)
                 counts[platform.id] = found.count
                 if !found.isEmpty { values.insert(platform.id) }
@@ -555,19 +555,7 @@ struct PlatformAccountsPage: View {
         guard !isSyncing else { return }
         isSyncing = true
         Task {
-            var reports = await NativeHomeRefresh.refresh(force: true)
-            var queued = 0
-            for platform in ["jd", "taobao", "pdd"] {
-                if platform == "pdd" && !PddAccountProtection.webAccessAllowed { continue }
-                for account in await ParcelAccounts.authorizedAccounts(for: platform) {
-                    if await NativeWebAutoSync.shared.request(platform, force: true,
-                                                               accountID: account.id) {
-                        queued += 1
-                    }
-                }
-            }
-            if queued > 0 { reports.append("已安排 \(queued) 个账号的购物订单同步") }
-            if reports.isEmpty { reports.append("尚无可自动同步的已授权账号") }
+            let reports = await ParcelManualSync.refreshAll()
             lastGlobalSync = Date().timeIntervalSince1970
             UserDefaults.standard.set(lastGlobalSync, forKey: "native.account.lastSync")
             isSyncing = false
@@ -940,6 +928,9 @@ struct PlatformWebLogin: UIViewRepresentable {
             }
             config.userContentController.add(context.coordinator, name: "pddQr")
         }
+        if platformID == "pdd", url.host == "mobile.yangkeduo.com", url.path == "/login.html" {
+            config.defaultWebpagePreferences.preferredContentMode = .desktop
+        }
         let view = WKWebView(frame: .zero, configuration: config)
         if qrLogin {
             // The AUTH_LOGIN QR is a PC-web sub-session (isPCPlatform unlock);
@@ -1203,7 +1194,7 @@ struct PlatformWebLogin: UIViewRepresentable {
         // Only a user-triggered action may save a visible first-party QR.
         // Do not change platform flags, intercept verification or exchange tickets.
         private static func isPddQRPage(_ url: URL?) -> Bool {
-            url?.scheme == "https" && url?.host == "m.pinduoduo.net" &&
+            url?.scheme == "https" && (url?.host == "m.pinduoduo.net" || url?.host == "mobile.yangkeduo.com") &&
             url?.path == "/login.html" && url?.user == nil && url?.password == nil &&
             (url?.port == nil || url?.port == 443)
         }
@@ -1329,7 +1320,7 @@ struct PlatformWebLogin: UIViewRepresentable {
 
         private static let pddHasVisibleQR = #"""
         (function(){
-          if(window.top!==window || location.origin!=='https://m.pinduoduo.net' || location.pathname!=='/login.html')return false;
+          if(window.top!==window || !['https://m.pinduoduo.net','https://mobile.yangkeduo.com'].includes(location.origin) || location.pathname!=='/login.html')return false;
           var visible=function(e){
             return !!e && e.getClientRects().length>0 &&
               getComputedStyle(e).visibility==='visible' &&
@@ -1342,7 +1333,7 @@ struct PlatformWebLogin: UIViewRepresentable {
 
         private static let pddOpenVisibleQR = #"""
         (function(){
-          if(window.top!==window || location.origin!=='https://m.pinduoduo.net' || location.pathname!=='/login.html')return false;
+          if(window.top!==window || !['https://m.pinduoduo.net','https://mobile.yangkeduo.com'].includes(location.origin) || location.pathname!=='/login.html')return false;
           var visible=function(e){return !!e && e.getClientRects().length>0 && getComputedStyle(e).visibility==='visible' && getComputedStyle(e).display!=='none' && getComputedStyle(e).opacity!=='0';};
           if(visible(document.querySelector('.qr-code-login-container')))return true;
           var button=document.querySelector('#login .login-box .qrcode-login');
@@ -1353,7 +1344,7 @@ struct PlatformWebLogin: UIViewRepresentable {
 
         private static let pddVisibleQR = #"""
         (function(){
-          if(window.top!==window || location.origin!=='https://m.pinduoduo.net' || location.pathname!=='/login.html')return '';
+          if(window.top!==window || !['https://m.pinduoduo.net','https://mobile.yangkeduo.com'].includes(location.origin) || location.pathname!=='/login.html')return '';
           var visible=function(e){return !!e && e.getClientRects().length>0 && getComputedStyle(e).visibility==='visible' && getComputedStyle(e).display!=='none' && getComputedStyle(e).opacity!=='0';};
           var container=document.querySelector('.qr-code-login-container');
           if(!visible(container) || visible(container.querySelector('.qr-code-mask')) || visible(container.querySelector('.success-area')))return '';

@@ -606,7 +606,7 @@ struct ParcelUpdatePage: View {
     private static let subsystemNames: [String: String] = [
         "jd": "京东", "taobao": "淘宝", "cainiao": "菜鸟",
         "pdd": "拼多多", "fengchao": "丰巢", "mi": "小米",
-        "douyin": "抖音", "kdniao": "快递鸟",
+        "mistore": "小米商城", "douyin": "抖音", "kdniao": "快递鸟",
         "kuaidi100": "快递100", "publictracking": "免费物流查询",
         "sf": "顺丰", "zto": "中通", "yto": "圆通",
         "sto": "申通", "jtexpress": "极兔", "ems": "邮政"
@@ -685,7 +685,7 @@ struct ParcelUpdatePage: View {
             let duration = entry.elapsed.map { String(format: " %.1f秒", $0) } ?? ""
             return "[\(stamp)] [\(entry.subsystem)] [\(entry.severity)]" + context + " " + entry.event + duration
         }
-        return (["ParcelHelper \(ParcelUpdateVersions.installed) · 本地运行日志",
+        return (["ParcelHelper \(ParcelUpdateVersions.installedDisplay) · 本地运行日志",
                  "仅包含流程阶段、状态和数量，不包含登录凭据及订单详情。", ""]
                 + lines).joined(separator: "\n")
     }

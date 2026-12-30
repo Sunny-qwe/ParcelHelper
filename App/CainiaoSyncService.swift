@@ -142,7 +142,7 @@ import CryptoKit
             for pkg in entries {
                 let mail = SyncJSON.first(pkg, ["mailNo", "mail_no"])
                 guard SyncJSON.isMail(mail), seen.insert(mail.uppercased()).inserted else { continue }
-                let station = SyncJSON.dict(pkg["packageStation"])
+                let station = SyncJSON.dict(pkg["packageStation"] ?? pkg["package_station"] ?? pkg["station"] ?? pkg["pkgStation"])
                 let feature = SyncJSON.dict(pkg["feature"])
                 let items = SyncJSON.list(pkg["packageItem"])
                 let firstItem = items.first ?? [:]
@@ -166,15 +166,30 @@ import CryptoKit
                 if parcel.code.isEmpty {
                     parcel.code = SyncJSON.pickup(SyncJSON.first(feature, ["stationOrderPickUpCode", "station_order_pick_up_code"]))
                 }
-                let status = SyncJSON.first(pkg, ["statusDesc", "status", "packageStatus"])
-                let upperStatus = status.uppercased()
-                if ["CANCEL", "REJECT", "RETURN", "LOST"].contains(upperStatus) &&
-                   parcel.code.isEmpty { continue }
-                // SIGN is delivered/picked, not an in-transit parcel. Propagate
-                // it to the merge layer so an existing parcel is marked picked,
-                // but do not insert historical signed parcels as new packages.
-                parcel.latest = upperStatus == "SIGN" ? "已签收" : status
-                parcel.arrived = !parcel.code.isEmpty
+                let raw = SyncJSON.first(pkg, ["logisticsStatus", "logistics_status", "packageStatus", "status"]).uppercased()
+                if ["CANCEL", "REJECT", "RETURN", "LOST"].contains(raw) { continue }
+                let label = SyncJSON.first(pkg, ["logisticsStatusDesc", "packageStatusDesc", "statusDesc",
+                                                   "lastLogisticDetail", "last_logistic_detail"])
+                let status = label.isEmpty ? raw : label
+                let signed = TrackMerge.date(SyncJSON.first(pkg, ["signedDate", "signed_date", "signTime"]))
+                let arrival = TrackMerge.date(SyncJSON.first(pkg, ["arrivalTime", "arriveTime", "inTime", "inStationTime"]))
+                    ?? TrackMerge.date(SyncJSON.first(station, ["arrivalTime", "inTime"]))
+                let atStation = !SyncJSON.first(station, ["stationId", "station_id"]).isEmpty
+                parcel.summaryStatus = ShipmentImport.cainiaoState(raw: raw, label: status, station: atStation,
+                                                                  signed: signed) ?? cainiaoStatus(pkg)
+                parcel.providerEvent = TrackMerge.date(SyncJSON.first(pkg, ["lastLogisticTime", "last_logistic_time", "statusTime"]))
+                    ?? arrival ?? signed
+                parcel.latest = raw == "AGENT_SIGN" && parcel.summaryStatus == .signed ? "已签收" : (cainiaoStatusLabel(status) ?? status)
+                // A code can survive delivery or be allocated before arrival.
+                if parcel.summaryStatus == nil && !parcel.code.isEmpty && (atStation || raw.isEmpty) {
+                    parcel.summaryStatus = .pending
+                }
+                parcel.arrived = parcel.summaryStatus == .pending
+                if parcel.arrived {
+                    parcel.arrivalTime = arrival.map { $0.timeIntervalSince1970 * 1000 }
+                } else {
+                    parcel.code = ""
+                }
                 out.append(parcel)
             }
             let total = Int(SyncJSON.str(body["totalPage"])) ?? 1
@@ -182,7 +197,8 @@ import CryptoKit
         }
         let candidates = out.indices.filter { index in
             let status = out[index].latest.uppercased()
-            return !["SIGN", "已签收", "已取件"].contains(status) ||
+            let reported = out[index].summaryStatus
+            return ((reported == nil || reported == .pending) && !["已签收", "已取件"].contains(status)) ||
                 ParcelStore.shared.snapshot.parcels.contains { $0.mailNo == out[index].mailNo && !$0.isDone && !$0.isSigned }
         }
         let key = "native.cainiao.trackCursor." + accountID
@@ -195,11 +211,16 @@ import CryptoKit
                 attempted += 1
                 if let detail = await cainiaoTrack(out[index].mailNo, accountID: accountID) {
                     if !detail.company.isEmpty { out[index].company = detail.company }
-                    if !detail.nodes.isEmpty {
-                        out[index].tracks = detail.nodes
-                        if out[index].latest != "已签收" {
-                            out[index].latest = detail.status.isEmpty ? (detail.nodes.first?.text ?? out[index].latest) : detail.status
-                        }
+                    let listedStatus = out[index].summaryStatus
+                    let useDetail = listedStatus != .picked && (listedStatus != .signed || detail.summaryStatus == .picked)
+                    if useDetail {
+                        out[index].summaryStatus = detail.summaryStatus ?? out[index].summaryStatus
+                    }
+                    out[index].tracks = detail.nodes
+                    if useDetail, !detail.status.isEmpty {
+                        out[index].latest = detail.status
+                    } else if out[index].latest.isEmpty {
+                        out[index].latest = TrackMerge.latest(detail.nodes)?.text ?? ""
                     }
                 }
             }
@@ -208,13 +229,33 @@ import CryptoKit
         return out
     }
 
+    private static func cainiaoStatus(_ record: [String: Any], trace: Bool = false) -> TrackingStatus? {
+        let fields = trace ? ["action", "status", "statusDesc"] :
+            ["packageStatus", "status", "latestStatus", "logisticsStatus", "statusDesc"]
+        let values = fields.map { SyncJSON.str(record[$0]).uppercased() }
+        if values.contains("已取件") { return .picked }
+        if values.contains("AGENT_SIGN") { return .pending }
+        if values.contains("SIGN") || values.contains("已签收") { return .signed }
+        if values.contains("待取件") { return .pending }
+        if !trace, Parcel.confirmsRecipientPickup(SyncJSON.str(record["statusDesc"])) { return .picked }
+        return nil
+    }
+
+    private static func cainiaoStatusLabel(_ raw: String) -> String? {
+        switch raw.uppercased() {
+        case "AGENT_SIGN": return "待取件"
+        case "SIGN": return "已签收"
+        default: return nil
+        }
+    }
+
     // Original utils/cainiao.ts: trackMailNo() with a PID query first, falling
     // back to carrier detection + queryalltrace. A failed trace lookup does not
     // invalidate the rest of the order-list import.
     static func cainiaoTrack(
         _ mail: String, accountID: String? = nil
-    ) async -> (company: String, nodes: [TrackNode], status: String)? {
-        func parse(_ result: [String: Any]) -> (company: String, nodes: [TrackNode], status: String) {
+    ) async -> (company: String, nodes: [TrackNode], status: String, summaryStatus: TrackingStatus?)? {
+        func parse(_ result: [String: Any]) -> (company: String, nodes: [TrackNode], status: String, summaryStatus: TrackingStatus?) {
             let data = SyncJSON.dict(result["data"])
             let payload = SyncJSON.dict(data["data"]).isEmpty ? data : SyncJSON.dict(data["data"])
             var containers: [[String: Any]] = []
@@ -232,12 +273,13 @@ import CryptoKit
                 for key in ["detailList", "traceList", "transitList", "traces", "routeList"] {
                     let list = SyncJSON.list(container[key])
                     let found = list.compactMap { item -> TrackNode? in
-                        let text = SyncJSON.first(item, ["standerdDesc", "standardDesc",
+                        let raw = SyncJSON.first(item, ["standerdDesc", "standardDesc",
                             "statusDesc", "desc", "content", "description", "action", "status"])
+                        let text = cainiaoStatusLabel(raw) ?? raw
                         guard !text.isEmpty else { return nil }
                         return TrackNode(time: SyncJSON.first(item,
                             ["time", "ocurrTimeStr", "occurTimeStr", "gmtCreate", "statusTime"]),
-                            text: text)
+                            text: text, status: cainiaoStatus(item, trace: true))
                     }
                     if !found.isEmpty {
                         nodes = Array(found.prefix(60))
@@ -252,21 +294,26 @@ import CryptoKit
                 SyncJSON.first($0, ["statusDesc", "packageStatus", "status",
                                     "latestStatus", "logisticsStatus"])
             }.first(where: { !$0.isEmpty }) ?? ""
-            let normalized = raw.uppercased()
+            let summaryStatus = containers.lazy.compactMap { cainiaoStatus($0) }.first
             let status: String
-            if normalized == "SIGN" { status = "已签收" }
+            if let label = cainiaoStatusLabel(raw) { status = label }
             else if Parcel.confirmsRecipientPickup(raw) ||
                     ["已签收", "签收成功", "待取件", "到站", "已妥投"]
                         .contains(where: { raw.contains($0) }) {
                 status = raw
             } else {
-                status = ""
+                switch summaryStatus {
+                case .picked: status = "已取件"
+                case .pending: status = "待取件"
+                case .signed: status = "已签收"
+                default: status = ""
+                }
             }
-            return (company, nodes, status)
+            return (company, nodes, status, summaryStatus)
         }
 
-        // An HTTP/MTOP SUCCESS with no trace nodes is still an empty result.
-        // Fall back to the receiver trace API in that case as well.
+        // A package status still has value without a timeline. Try to fill in
+        // the missing events from the receiver trace API before returning it.
         let primary = try? await mtop(
             "mtop.cainiao.logisticsdetail.packages.pid.orderCode.mailNo.get",
             data: ["mailNo": mail], accountID: accountID)
@@ -294,7 +341,8 @@ import CryptoKit
             let second = parse(alternate)
             if !second.nodes.isEmpty || !second.status.isEmpty {
                 return (second.company.isEmpty ? first?.company ?? "" : second.company,
-                        second.nodes, second.status.isEmpty ? first?.status ?? "" : second.status)
+                        second.nodes, second.status.isEmpty ? first?.status ?? "" : second.status,
+                        second.summaryStatus ?? first?.summaryStatus)
             }
         }
         if let first, !first.status.isEmpty || !first.company.isEmpty { return first }

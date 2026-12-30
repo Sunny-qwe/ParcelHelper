@@ -292,23 +292,7 @@ struct PickupHome: View {
     @AppStorage("native.id.pdd.enabled") private var showPddIdentity = true
     @AppStorage("native.id.jd.enabled") private var showJDIdentity = true
 
-    private var pending: [Parcel] {
-        store.snapshot.parcels
-            .filter { $0.type == "delivery" && $0.isPending }
-            .sorted { ($0.arrivedAt ?? $0.createdAt) > ($1.arrivedAt ?? $1.createdAt) }
-    }
-    private var picked: [Parcel] {
-        store.snapshot.parcels.filter { $0.type == "delivery" && $0.isDone }
-    }
-    private var monthPicked: Int {
-        picked.filter {
-            guard let timestamp = $0.pickedAt else { return false }
-            return Calendar.current.isDate(
-                Date(timeIntervalSince1970: timestamp / 1000),
-                equalTo: Date(), toGranularity: .month)
-        }.count
-    }
-    private var groups: [PickupGroup] {
+    private func groups(for pending: [Parcel]) -> [PickupGroup] {
         let grouped = Dictionary(grouping: pending) { parcel -> String in
             let text = [parcel.address, parcel.courierStationName, parcel.smsContent]
                 .joined(separator: " ")
@@ -326,6 +310,9 @@ struct PickupHome: View {
     }
 
     var body: some View {
+        let summary = pickupSummary()
+        let pending = summary.pending
+        let groups = self.groups(for: pending)
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .firstTextBaseline) {
@@ -344,8 +331,8 @@ struct PickupHome: View {
                     symbol: "tray.and.arrow.down.fill"
                 )
                 HStack(spacing: 10) {
-                    statChip("本月已取", value: "\(monthPicked)", symbol: "checkmark.circle.fill", tint: PH.green)
-                    statChip("累计已取", value: "\(picked.count)", symbol: "archivebox.fill", tint: accent)
+                    statChip("本月已取", value: "\(summary.monthPicked)", symbol: "checkmark.circle.fill", tint: PH.green)
+                    statChip("累计已取", value: "\(summary.picked)", symbol: "archivebox.fill", tint: accent)
                 }
 
                 if showTaobaoIdentity || showCainiaoIdentity || showPddIdentity || showJDIdentity {
@@ -437,7 +424,6 @@ struct PickupHome: View {
         .sheet(isPresented: $batchPickup) {
             NavigationStack { BatchPickupPage() }
         }
-        .task { _ = await NativeHomeRefresh.refresh() }
         .alert("同步结果", isPresented: Binding(
             get: { refreshNotice != nil },
             set: { if !$0 { refreshNotice = nil } })) {
@@ -445,6 +431,26 @@ struct PickupHome: View {
             } message: {
                 Text(refreshNotice ?? "")
             }
+    }
+
+    private func pickupSummary() -> (pending: [Parcel], picked: Int, monthPicked: Int) {
+        let month = Calendar.current.dateInterval(of: .month, for: Date())
+        var pending: [Parcel] = []
+        var picked = 0, monthPicked = 0
+        for parcel in store.snapshot.parcels where parcel.type == "delivery" {
+            switch parcel.lifecycle {
+            case .pending: pending.append(parcel)
+            case .picked:
+                picked += 1
+                if let time = parcel.pickedAt, let month {
+                    let date = Date(timeIntervalSince1970: time / 1000)
+                    if date >= month.start && date < month.end { monthPicked += 1 }
+                }
+            default: break
+            }
+        }
+        pending.sort { ($0.arrivedAt ?? $0.createdAt) > ($1.arrivedAt ?? $1.createdAt) }
+        return (pending, picked, monthPicked)
     }
 
     private func statChip(_ label: String, value: String, symbol: String, tint: Color) -> some View {
@@ -512,35 +518,35 @@ struct ParcelsHome: View {
     @State private var search = ""
     @State private var searchExpanded = false
     @FocusState private var searchFocused: Bool
-    @State private var finding = false
     @State private var importing = false
-    @State private var batchImport = false
     @State private var deleteTarget: Parcel?
     @State private var selectedParcel: Parcel?
 
-    private var counts: [Int] {
-        let rows = store.snapshot.parcels.filter { $0.type == "delivery" }
-        return [rows.count, rows.filter(\.isTransit).count,
-                rows.filter(\.isPending).count,
-                rows.filter { $0.isDone || $0.isSigned }.count,
-                 rows.filter(\.isOtherStatus).count]
-    }
-    private var visible: [Parcel] {
-        store.snapshot.parcels.filter { p in
-            guard p.type == "delivery" else { return false }
-            let state = filter == 0 || (filter == 1 && p.isTransit) ||
-                (filter == 2 && p.isPending) ||
-                (filter == 3 && (p.isDone || p.isSigned)) || (filter == 4 && p.isOtherStatus)
-            let text = [p.title, p.displayCode, p.mailNo ?? "", p.stationText,
-                        p.smsContent, p.trackLatest ?? "", p.trackCompany ?? ""]
-                .joined(separator: " ")
-            return state && (search.isEmpty || text.localizedCaseInsensitiveContains(search))
+    private func listData() -> ([Int], [Parcel]) {
+        var counts = Array(repeating: 0, count: 5)
+        var rows: [(parcel: Parcel, completed: Bool)] = []
+        for p in store.snapshot.parcels where p.type == "delivery" {
+            let group = p.listGroup
+            counts[0] += 1
+            counts[group.rawValue] += 1
+            guard filter == 0 || group.rawValue == filter else { continue }
+            if !search.isEmpty {
+                let text = [p.title, p.displayCode, p.mailNo ?? "", p.stationText,
+                            p.smsContent, p.trackLatest ?? "", p.trackCompany ?? ""]
+                    .joined(separator: " ")
+                guard text.localizedCaseInsensitiveContains(search) else { continue }
+            }
+            rows.append((p, group == .completed))
         }
-        .sorted { (($0.isDone || $0.isSigned) ? 1 : 0, -$0.createdAt) <
-                  (($1.isDone || $1.isSigned) ? 1 : 0, -$1.createdAt) }
+        rows.sort {
+            if $0.completed != $1.completed { return !$0.completed }
+            return $0.parcel.createdAt > $1.parcel.createdAt
+        }
+        return (counts, rows.map { $0.parcel })
     }
 
     var body: some View {
+        let (counts, visible) = listData()
         List {
             Section {
                 VStack(alignment: .leading, spacing: 15) {
@@ -686,27 +692,22 @@ struct ParcelsHome: View {
                 }
                 .accessibilityLabel(searchExpanded ? "收起搜索" : "搜索包裹")
                 Button { importing = true } label: {
-                    Image(systemName: "square.and.arrow.down")
-                }
-                .accessibilityLabel("导入包裹")
-                Menu {
-                    Button("添加运单", systemImage: "plus") { finding = true }
-                    Button("批量导入运单", systemImage: "list.bullet") { batchImport = true }
-                } label: {
                     Image(systemName: "plus")
                 }
-                .accessibilityLabel("添加包裹")
+                .accessibilityLabel("添加与同步包裹")
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) { SyncStatusStrip() }
         .refreshable { _ = await ParcelManualSync.refreshAll() }
-        .sheet(isPresented: $finding) {
-            NavigationStack { NativeTrackSearchPage() }
-        }
         .sheet(isPresented: $importing) {
-            NavigationStack { PlatformsHome() }
-        }
-        .sheet(isPresented: $batchImport) {
-            NavigationStack { BatchWaybillPage() }
+            NavigationStack {
+                PlatformsHome()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { importing = false }
+                        }
+                    }
+            }
         }
         .navigationDestination(item: $selectedParcel) { target in
             ParcelDetail(parcelID: target.uuid)
@@ -1017,13 +1018,13 @@ struct ParcelDetail: View {
             do {
                 let latest=try await NativeTracking.lookup(mail,source:p.source ?? p.srcApp?.id,
                     shipperCode:p.shipperCode ?? "",phone:NativeTracking.phone(for: mail),
-                    accountIDs:p.linkedAccounts ?? [],
+                    accountIDs: p.trackingAccountIDs, pddLookups: p.pddLookups,
                     newerThan:TrackMerge.latest(p.trackNodes).flatMap { TrackMerge.date($0.time) })
                 guard !Task.isCancelled, var current=store.snapshot.parcels.first(where:{
                     $0.uuid == parcelID && $0.mailNo == mail && ($0.linkedAccounts ?? []) == (p.linkedAccounts ?? [])
                 }) else {return}
                 let previous = current
-                TrackMerge.apply(to: &current, nodes: latest.nodes, summary: latest.latest)
+                TrackMerge.apply(to: &current, nodes: latest.nodes, summary: latest.latest, summaryStatus: latest.summaryStatus)
                 if !latest.company.isEmpty {current.trackCompany=latest.company}
                 if !latest.shipperCode.isEmpty {current.shipperCode=latest.shipperCode}
                 if !latest.isCached { current.trackUpdatedAt=Date().timeIntervalSince1970*1000 }
@@ -1176,81 +1177,17 @@ struct ParcelDetail: View {
 struct StatsHome: View {
     @EnvironmentObject private var store: ParcelStore
     @State private var statisticsRange = "all"
-    private var rangeStart: Date? {
-        let cal = Calendar.current
-        switch statisticsRange {
-        case "month": return cal.dateInterval(of: .month, for: Date())?.start
-        case "quarter": return cal.date(byAdding: .month, value: -3, to: Date())
-        case "year": return cal.dateInterval(of: .year, for: Date())?.start
-        default: return nil
-        }
+    private struct Request: Equatable {
+        let revision: Date
+        let range: String
+        let day: Date
     }
-    private var parcels: [Parcel] {
-        store.snapshot.parcels.filter { parcel in
-            guard parcel.type == "delivery" else { return false }
-            guard let start = rangeStart else { return true }
-            return Date(timeIntervalSince1970: parcel.createdAt / 1000) >= start
-        }
-    }
-    private var picked: [Parcel] { parcels.filter(\.isDone) }
-    private var signed: [Parcel] { parcels.filter(\.isSigned) }
-    private var pending: Int { parcels.filter(\.isPending).count }
-    private var inTransit: Int { parcels.filter(\.isTransit).count }
-    private var pickedEvents: [Parcel] {
-        store.snapshot.parcels.filter { parcel in
-            guard parcel.type == "delivery", parcel.isDone, let timestamp = parcel.pickedAt else { return false }
-            let date = Date(timeIntervalSince1970: timestamp / 1000)
-            return date <= Date() && (rangeStart.map { date >= $0 } ?? true)
-        }
-    }
-    private var monthCount: Int {
-        pickedEvents.filter {
-            guard let timestamp = $0.pickedAt else { return false }
-            return Calendar.current.isDate(
-                Date(timeIntervalSince1970: timestamp / 1000),
-                equalTo: Date(), toGranularity: .month)
-        }.count
-    }
-    private var ranking: [(String, Int)] {
-        Dictionary(grouping: pickedEvents.filter { $0.stationText != "其他驿站" || !$0.courierStationUuid.isEmpty }) { p in
-            store.snapshot.stations.first(where: { $0.id == p.courierStationUuid })?
-                .courierStationName ?? p.stationText
-        }
-            .map { ($0.key, $0.value.count) }
-            .sorted { $0.1 > $1.1 }
-            .prefix(3).map { $0 }
-    }
-    private var months: [(String, Int)] {
-        let cal = Calendar.current
-        return (0..<5).reversed().compactMap { offset -> (String, Int)? in
-            guard let d = cal.date(byAdding: .month, value: -offset, to: Date()) else { return nil }
-            let count = pickedEvents.filter {
-                guard let timestamp = $0.pickedAt else { return false }
-                return cal.isDate(Date(timeIntervalSince1970: timestamp / 1000), equalTo: d, toGranularity: .month)
-            }.count
-            return ("\(cal.component(.month, from: d))月", count)
-        }
-    }
-    // Estimate the average *clock time of arrival*, not elapsed delivery duration.
-    // Only timestamped last-mile arrival events count. "codeTime" is pickup
-    // code metadata and is not a trustworthy logistics arrival timestamp.
-    private var arrivalSamples: [Int] {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
-        return store.snapshot.parcels.compactMap { parcel in
-            guard parcel.type == "delivery", !parcel.isOtherStatus,
-                  let date = parcel.firstStationArrival,
-                  date <= Date(), rangeStart.map({ date >= $0 }) ?? true else { return nil }
-            let parts = calendar.dateComponents([.hour, .minute], from: date)
-            guard let hour = parts.hour, let minute = parts.minute else { return nil }
-            return hour * 60 + minute
-        }
-    }
-    private var averageArrivalMinute: Int? {
-        ParcelStatistics.circularMeanMinute(arrivalSamples)
-    }
+    @State private var completed: Request?
+    @State private var report: ParcelStatistics.Report?
+    @State private var day = Calendar.current.startOfDay(for: Date())
 
     var body: some View {
+        let request = Request(revision: store.snapshot.updatedAt, range: statisticsRange, day: day)
         ScrollView {
             VStack(alignment: .leading, spacing: 13) {
                 HStack(alignment: .firstTextBaseline) {
@@ -1270,43 +1207,72 @@ struct StatsHome: View {
                 }.pickerStyle(.segmented)
                 Text("包裹数量按录入时间；取件趋势、驿站排行和到站时间按实际事件日期。")
                     .font(.caption).foregroundStyle(.secondary)
-                LazyVGrid(columns: [
-                    GridItem(.flexible(), spacing: 9),
-                    GridItem(.flexible(), spacing: 9)
-                ], spacing: 9) {
-                    metricTile("全部包裹", value: "\(parcels.count)",
-                               symbol: "shippingbox.fill", color: accent)
-                    metricTile("已签收", value: "\(signed.count)",
-                               symbol: "checkmark.seal.fill", color: PH.green)
-                    metricTile("待取件", value: "\(pending)",
-                               symbol: "tray.and.arrow.down.fill", color: PH.orange)
-                    metricTile("运输中", value: "\(inTransit)",
-                               symbol: "truck.box.fill", color: accent)
-                    metricTile("累计已取", value: "\(picked.count)",
-                               symbol: "checkmark.circle.fill", color: PH.green)
-                    metricTile("本月已取", value: "\(monthCount)",
-                               symbol: "calendar", color: PH.orange)
+                if completed == request, let report {
+                    StatisticsPanels(report: report)
+                } else {
+                    ProgressView("正在统计…").frame(maxWidth: .infinity).padding(.vertical, 40)
                 }
-
-                Text("“已签收”来自物流状态，与本人已取件分开统计；取件趋势仅统计已取件包裹。")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 3)
-
-                DashboardSection("取件趋势", subtitle: "最近 5 个月")
-                trendPanel
-
-                DashboardSection("常用驿站", subtitle: "按已取件数量")
-                rankingPanel
-
-                DashboardSection("平均到站时间", subtitle: "基于真实物流轨迹")
-                arrivalPanel
             }
             .padding(.horizontal, 18)
             .padding(.top, 15)
             .padding(.bottom, 118)
         }
         .background(PH.page)
+        .onAppear { day = Calendar.current.startOfDay(for: Date()) }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+            day = Calendar.current.startOfDay(for: Date())
+        }
+        .task(id: request) {
+            guard completed != request, store.snapshot.updatedAt == request.revision else { return }
+            let snapshot = store.snapshot
+            guard let value = try? await ParcelStatistics.report(
+                parcels: snapshot.parcels, stations: snapshot.stations, range: request.range
+            ), !Task.isCancelled, store.snapshot.updatedAt == request.revision,
+               statisticsRange == request.range, day == request.day else { return }
+            report = value
+            completed = request
+        }
+    }
+
+}
+
+private struct StatisticsPanels: View {
+    let report: ParcelStatistics.Report
+
+    var body: some View {
+        Group {
+            LazyVGrid(columns: [
+                GridItem(.flexible(), spacing: 9),
+                GridItem(.flexible(), spacing: 9)
+            ], spacing: 9) {
+                metricTile("全部包裹", value: "\(report.total)",
+                           symbol: "shippingbox.fill", color: accent)
+                metricTile("已签收", value: "\(report.signed)",
+                           symbol: "checkmark.seal.fill", color: PH.green)
+                metricTile("待取件", value: "\(report.pending)",
+                           symbol: "tray.and.arrow.down.fill", color: PH.orange)
+                metricTile("运输中", value: "\(report.inTransit)",
+                           symbol: "truck.box.fill", color: accent)
+                metricTile("累计已取", value: "\(report.picked)",
+                           symbol: "checkmark.circle.fill", color: PH.green)
+                metricTile("本月已取", value: "\(report.monthCount)",
+                           symbol: "calendar", color: PH.orange)
+            }
+
+            Text("“已签收”来自物流状态，与本人已取件分开统计；取件趋势仅统计已取件包裹。")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 3)
+
+            DashboardSection("取件趋势", subtitle: "最近 5 个月")
+            trendPanel
+
+            DashboardSection("常用驿站", subtitle: "按已取件数量")
+            rankingPanel
+
+            DashboardSection("平均到站时间", subtitle: "基于真实物流轨迹")
+            arrivalPanel
+        }
     }
 
     private func metricTile(
@@ -1348,13 +1314,13 @@ struct StatsHome: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
-                Text("\(months.reduce(0) { $0 + $1.1 }) 件")
+                Text("\(report.months.reduce(0) { $0 + $1.1 }) 件")
                     .font(.system(size: 17, weight: .bold, design: .rounded))
                     .foregroundStyle(accent)
             }
-            let ceiling = max(1, months.map { $0.1 }.max() ?? 0)
+            let ceiling = max(1, report.months.map { $0.1 }.max() ?? 0)
             HStack(alignment: .bottom, spacing: 14) {
-                ForEach(Array(months.enumerated()), id: \.offset) { _, month in
+                ForEach(Array(report.months.enumerated()), id: \.offset) { _, month in
                     VStack(spacing: 6) {
                         Text("\(month.1)")
                             .font(.system(size: 11, weight: .semibold, design: .rounded))
@@ -1385,14 +1351,14 @@ struct StatsHome: View {
 
     private var rankingPanel: some View {
         VStack(spacing: 12) {
-            if ranking.isEmpty {
+            if report.ranking.isEmpty {
                 DashboardEmpty(
                     title: "还没有驿站排行",
                     subtitle: "实际取件后才会计入排行；物流签收不等于本人已取",
                     symbol: "mappin.and.ellipse"
                 )
             } else {
-                ForEach(Array(ranking.enumerated()), id: \.offset) { rank, item in
+                ForEach(Array(report.ranking.enumerated()), id: \.offset) { rank, item in
                     HStack(spacing: 12) {
                         Text("\(rank + 1)")
                             .font(.system(size: 16, weight: .bold, design: .rounded))
@@ -1408,7 +1374,7 @@ struct StatsHome: View {
                             .font(.system(size: 13, weight: .semibold, design: .rounded))
                             .foregroundStyle(.secondary)
                     }
-                    if rank != ranking.count - 1 { Divider().opacity(0.5) }
+                    if rank != report.ranking.count - 1 { Divider().opacity(0.5) }
                 }
             }
         }
@@ -1417,24 +1383,22 @@ struct StatsHome: View {
         .background(PH.card, in: RoundedRectangle(cornerRadius: 24))
     }
 
-    private func durationLabel(_ values: [TimeInterval]) -> String {
-        guard !values.isEmpty else { return "暂无有效记录" }
-        return String(format: "%.1f 小时（%d 件）", values.reduce(0, +) / Double(values.count) / 3600, values.count)
+    private func durationLabel(_ values: ParcelStatistics.DurationSummary) -> String {
+        guard values.count > 0 else { return "暂无有效记录" }
+        return String(format: "%.1f 小时（%d 件）", values.seconds / Double(values.count) / 3600, values.count)
     }
 
     private var arrivalPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
-            let shipping = parcels.compactMap(\.shippingDuration)
-            let pickup = pickedEvents.compactMap(\.pickupDuration)
-            LabeledContent("平均运输耗时", value: durationLabel(shipping))
-            LabeledContent("平均取件耗时", value: durationLabel(pickup))
-            if let minutes = averageArrivalMinute {
+            LabeledContent("平均运输耗时", value: durationLabel(report.shipping))
+            LabeledContent("平均取件耗时", value: durationLabel(report.pickup))
+            if let minutes = report.averageArrivalMinute {
                 HStack(alignment: .firstTextBaseline) {
                     Text(String(format: "%02d:%02d", minutes / 60, minutes % 60))
                         .font(.system(size: 32, weight: .bold, design: .rounded))
                         .monospacedDigit()
                     Spacer()
-                    Text("\(arrivalSamples.count) 件有效记录")
+                    Text("\(report.arrivalCount) 件有效记录")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
@@ -1513,6 +1477,8 @@ struct SettingsHome: View {
                 }
                 settingsGroup {
                     nativeRow("快捷指令与自动化", "bolt.fill", PH.orange) { ShortcutsSettingsPage() }
+                    Divider().padding(.leading, 58)
+                    nativeRow("取件状态关键词", "text.magnifyingglass", .blue) { PickupKeywordSettings() }
                     Divider().padding(.leading, 58)
                     nativeRow("驿站管理", "building.2.fill", .cyan) { StationsHome() }
                     Divider().padding(.leading, 58)
@@ -1929,52 +1895,188 @@ struct StationEditor: View {
         dismiss()
     }
 }
-struct PlatformsHome: View {
-    private let platforms: [(String, String, String)] = [
-        ("淘宝", "taobao", "bag"),
-        ("京东", "jd", "shippingbox"),
-        ("拼多多", "pdd", "cart"),
-        ("抖音商城", "douyin", "play.rectangle"),
-        ("菜鸟", "cainiao", "shippingbox.fill"),
-        ("丰巢", "fengchao", "square.grid.2x2"),
-        ("小米", "xiaomi", "cube.box")
-    ]
+private struct SyncStatusStrip: View {
+    @ObservedObject private var progress = SyncProgress.shared
+    @ObservedObject private var web = NativeWebAutoSync.shared
     var body: some View {
-        List {
-            Section {
-                Label("抖音提供打开官网、返回自动识别剪贴板的快速导入；其他平台可手动粘贴物流文字。自动读取完整订单需要对应平台开放授权。", systemImage: "info.circle")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+        let running = !progress.native.isEmpty || web.remaining > 0
+        if running || !progress.summary.isEmpty {
+            HStack(spacing: 10) {
+                if running { ProgressView().controlSize(.small) }
+                VStack(alignment: .leading, spacing: 3) {
+                    if !progress.native.isEmpty { Text(progress.native) }
+                    if web.remaining > 0 {
+                        let title = web.activePlatform.map { ParcelRunLog.displaySubsystem($0) } ?? "网页订单"
+                        Text("\(title) · 还有 \(web.remaining) 个网页任务")
+                    }
+                    if !running { Text(progress.summary).lineLimit(3) }
+                }
+                .font(.footnote)
+                Spacer(minLength: 0)
             }
-            Section("物流导入") {
-                ForEach(platforms, id: \.1) { item in
-                    NavigationLink {
-                        if item.1 == "douyin" {
-                            DouyinImportView()
-                        } else {
-                            PlatformImportView(platformName: item.0, platformID: item.1)
-                        }
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: item.2).frame(width: 28).foregroundStyle(accent)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.0)
-                                Text("粘贴物流详情 · 识别运单/取件码")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.vertical, 4)
+            .padding(.horizontal).padding(.vertical, 9)
+            .background(.regularMaterial)
+        }
+    }
+}
+
+struct PlatformsHome: View {
+    @State private var sessions: [String: [String]] = [:]
+    @State private var loaded = false
+    @State private var busy: String?
+    @State private var report = ""
+    @AppStorage("native.home.lastRefresh") private var lastSync = 0.0
+    private var platforms: [PlatformWebsite] {
+        PlatformCatalog.rows.filter { NativeParcelSync.platforms.contains($0.id) || NativeWebAutoSync.platforms.contains($0.id) }
+    }
+
+    private func paused(_ id: String) -> Bool {
+        if id == "pdd" { return !PddAccountProtection.webAccessAllowed }
+        return ["taobao", "cainiao"].contains(id) &&
+            (UserDefaults.standard.object(forKey: "native.platform.enabled." + id) as? Bool) == false
+    }
+
+    private func loadSessions() async {
+        var found: [String: [String]] = [:]
+        for platform in platforms {
+            guard !Task.isCancelled else { return }
+            let id = platform.id
+            if id == "mi" {
+                if NativeMiExpress.hasSession { found[id] = [ParcelAccounts.activeID(for: id)] }
+            } else if id == "cainiao" {
+                found[id] = found["taobao"]
+            } else if id == "pdd" && paused(id) {
+                continue
+            } else {
+                let profiles = await ParcelAccounts.authorizedAccounts(for: id)
+                if !profiles.isEmpty { found[id] = profiles.map(\.id) }
+            }
+        }
+        guard !Task.isCancelled else { return }
+        sessions = found
+        loaded = true
+    }
+
+    private func sync(_ id: String? = nil) {
+        guard busy == nil else { return }
+        busy = id ?? "all"
+        report = ""
+        Task {
+            defer { busy = nil }
+            guard let id else {
+                let messages = await ParcelManualSync.refreshAll()
+                report = messages.joined(separator: "\n")
+                return
+            }
+            var results: [String] = []
+            for account in sessions[id] ?? [] {
+                guard !paused(id), UIApplication.shared.applicationState == .active else { break }
+                let name = id == "mi" ? "小米" : ParcelAccounts.displayName(account, platform: id)
+                if NativeParcelSync.platforms.contains(id) {
+                    do {
+                        let result = try await NativeParcelSync.run(id, force: true, accountID: account)
+                        results.append(name + " · " + result.description)
+                    } catch let skip as NativeSyncDeferred {
+                        results.append(name + " · " + skip.reason)
+                    } catch { results.append(name + " · " + error.localizedDescription) }
+                }
+                if NativeWebAutoSync.platforms.contains(id) {
+                    let web = NativeWebAutoSync.shared
+                    _ = await web.request(id, force: true, accountID: account)
+                    results.append(name + " · " + web.lastQueueDecision(id, accountID: account))
+                }
+            }
+            report = results.joined(separator: "\n")
+        }
+    }
+
+    @ViewBuilder private func platformRow(_ platform: PlatformWebsite) -> some View {
+        let id = platform.id
+        let count = sessions[id]?.count ?? 0
+        let last = UserDefaults.standard.double(forKey: "native.sync.success." + id)
+        let result = UserDefaults.standard.string(forKey: "native.sync.result." + id)
+        let available = count > 0 && !paused(id)
+        HStack(spacing: 12) {
+            NavigationLink {
+                if id == "mi" { XiaomiAccountPage() }
+                else { MultiAccountPage(platformID: id) }
+            } label: {
+                PlatformBrandMark(id: id)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(platform.title).font(.headline)
+                    if available {
+                        HStack {
+                            Text("\(count) 个账号")
+                            if last > 0 { Text(Date(timeIntervalSince1970: last), style: .relative) + Text("前同步") }
+                        }.font(.caption).foregroundStyle(.secondary)
+                        if let result { Text(result).lineLimit(2).font(.caption).foregroundStyle(.secondary) }
+                    } else {
+                        Text(paused(id) ? "同步已暂停" : (last > 0 ? "请重新登录" : "去授权"))
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
-            Section("授权状态") {
-                Label("普通网页版登录不等于订单 API 授权", systemImage: "lock.shield")
-                    .foregroundStyle(.secondary)
-                Text("不会请求账号密码，也不会把账号 Cookie 上传到第三方服务器。官方接口获得授权后，才能增加自动订单同步。")
-                    .font(.footnote).foregroundStyle(.secondary)
+            .accessibilityHint("管理账号")
+            if available {
+                Button("同步") { sync(id) }
+                    .buttonStyle(.bordered).controlSize(.small).disabled(busy != nil)
+                    .accessibilityLabel("同步" + platform.title)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Button { sync() } label: {
+                    HStack {
+                        if busy != nil { ProgressView() }
+                        else { Image(systemName: "arrow.triangle.2.circlepath") }
+                        Text(busy == nil ? "同步全部平台" : "正在同步…")
+                        Spacer()
+                        if lastSync > 0 {
+                            Text(Date(timeIntervalSince1970: lastSync), style: .time).font(.caption)
+                        }
+                    }
+                }.disabled(busy != nil)
+                if !report.isEmpty {
+                    DisclosureGroup("本次请求详情") { Text(report).font(.footnote) }
+                }
+            }
+            Section("添加包裹") {
+                NavigationLink { NativeTrackSearchPage() } label: { Label("添加运单", systemImage: "shippingbox") }
+                NavigationLink { BatchWaybillPage() } label: { Label("批量导入运单", systemImage: "list.bullet") }
+                NavigationLink {
+                    List(platforms) { item in
+                        NavigationLink {
+                            if item.id == "douyin" { DouyinImportView() }
+                            else { PlatformImportView(platformName: item.title, platformID: item.id) }
+                        } label: { Text(item.title) }
+                    }.navigationTitle("选择物流来源")
+                } label: { Label("粘贴物流信息", systemImage: "doc.on.clipboard") }
+            }
+            if loaded {
+                let ready = platforms.filter { sessions[$0.id] != nil && !paused($0.id) }
+                let others = platforms.filter { sessions[$0.id] == nil || paused($0.id) }
+                if !ready.isEmpty {
+                    Section("可同步 · 点击平台管理账号") {
+                        ForEach(ready) { platform in platformRow(platform) }
+                    }
+                }
+                if !others.isEmpty {
+                    Section("授权与启用") { ForEach(others) { platform in platformRow(platform) } }
+                }
+            } else { ProgressView("检查本机账号…") }
+            Section {
+                NavigationLink("刷新与同步") { RefreshSettingsPage() }
+                NavigationLink("同步日志") { ParcelRunLogPage() }
             }
         }
         .navigationTitle("平台导入")
+        .navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .top, spacing: 0) { SyncStatusStrip() }
+        .task { await loadSessions() }
     }
 }
 struct CourierSettings: View {

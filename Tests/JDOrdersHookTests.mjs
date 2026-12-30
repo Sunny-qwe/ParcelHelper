@@ -154,6 +154,33 @@ explicitPickup.responseText = JSON.stringify({body:{
 explicitPickup.send();
 assert.equal(win.ParcelHelperJD.logistics().pickup, "8-1-12345");
 assert.equal(win.ParcelHelperJD.logistics().station, "测试驿站");
+assert.equal(win.ParcelHelperJD.logistics().tracks[0].status, "pending");
+
+const statusOnly = new FakeXHR();
+statusOnly.responseURL = "https://api.m.jd.com/client.action?functionId=get_logistics_list_by_order_m";
+statusOnly.responseText = JSON.stringify({body:{
+  carriageId:"SF123456789012", wlStateDesc:"已取件"
+}});
+statusOnly.send();
+const collected = JSON.parse(vm.runInNewContext(tracking, context));
+assert.equal(collected.mail, "SF123456789012");
+assert.equal(collected.summaryStatus, "picked", "official package status is usable without a route");
+assert.equal(collected.tracks.length, 0);
+
+const finalOrders = new FakeXHR();
+finalOrders.responseURL = "https://api.m.jd.com/client.action?functionId=order_list_m";
+finalOrders.responseText = JSON.stringify({body:{orderList:[
+  {orderId:normal.orderId, orderStatusInfo:{orderStatusName:"已签收"}},
+  {orderId:"123456789013", orderStatusInfo:{orderStatusName:"已送达"},
+    progressInfo:{progressId:"logistics", content:"待取件"}},
+  {orderId:"123456789014", orderStatusInfo:{orderStatusName:"已完成"},
+    progressInfo:{progressId:"logistics", content:"包裹状态已更新"}}
+]}});
+finalOrders.send();
+const statuses = win.ParcelHelperJD.snapshot().orders;
+assert.equal(statuses.find(x=>x.id===normal.orderId)?.summaryStatus,"signed");
+assert.equal(statuses.find(x=>x.id==="123456789013")?.summaryStatus,"pending");
+assert.equal(statuses.find(x=>x.id==="123456789014")?.summaryStatus,null,"order completion is not pickup evidence");
 const empty = new FakeXHR();
 empty.responseURL = "https://api.m.jd.com/client.action?functionId=order_list_m";
 empty.responseText = JSON.stringify({body:{orderList:[]}});
@@ -165,4 +192,19 @@ const busy = JSON.parse(vm.runInNewContext(orders,{
 }));
 assert.equal(busy.problem,"busy");
 assert.equal(busy.orders.length,0);
-console.log("PASS: JD order fixtures, pagination, explicit pickup, empty responses, busy page and origin isolation");
+
+const updated = new FakeXHR();
+updated.responseURL = logisticsXHR.responseURL;
+updated.responseText = JSON.stringify({body:{
+  carrierInfos:[{waybillNumber:'JD123456789',carrierName:'京东物流'}],
+  orderMessageList:[{crateTime:'2026-11-25 09:00',message:'已到站，请取件'}],
+  virtualNumberInfo:{virtualNumber:'3-2-5432',stationName:'测试站'}
+}});
+updated.send();
+const nextRoute=win.ParcelHelperJD.logistics();
+assert.equal(nextRoute.mail,'JD123456789');
+assert.equal(nextRoute.pickup,'3-2-5432');
+assert.equal(nextRoute.station,'测试站');
+assert.equal(nextRoute.tracks[0].text,'已到站，请取件');
+
+console.log("PASS: JD order pagination, tracking, pickup and origin isolation");

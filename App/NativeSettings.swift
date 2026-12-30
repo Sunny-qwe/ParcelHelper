@@ -64,6 +64,35 @@ struct PlatformImportHubPage: View {
     var body: some View { PlatformsHome().navigationTitle("平台物流导入") }
 }
 
+struct PickupKeywordSettings: View {
+    @EnvironmentObject private var store: ParcelStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var pending = UserDefaults.standard.stringArray(forKey: PickupKeywords.pendingKey)?.joined(separator: "，") ?? ""
+    @State private var picked = UserDefaults.standard.stringArray(forKey: PickupKeywords.pickedKey)?.joined(separator: "，") ?? ""
+
+    var body: some View {
+        Form {
+            Section("待取件") {
+                TextField("例如：已存至邻里服务站", text: $pending, axis: .vertical)
+            }
+            Section("已取件") {
+                TextField("例如：本人已核销出库", text: $picked, axis: .vertical)
+            }
+            Text("匹配物流文字，多个短语用逗号分隔。清空后仅使用内置规则。平台明确状态优先。请使用完整短语，以免误判。同步时已确认取件的记录不会自动撤销。")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        .navigationTitle("取件状态关键词")
+        .toolbar {
+            Button("保存") {
+                UserDefaults.standard.set(PickupKeywords.parse(pending), forKey: PickupKeywords.pendingKey)
+                UserDefaults.standard.set(PickupKeywords.parse(picked), forKey: PickupKeywords.pickedKey)
+                store.persist()
+                dismiss()
+            }
+        }
+    }
+}
+
 struct ShortcutsSettingsPage: View {
     @AppStorage("native.clipboard.autoRecognize") private var autoRecognizeClipboard = true
 
@@ -228,6 +257,8 @@ struct IdentityDetailPage: View {
     @State private var identityGeneration = 0
     @State private var officialPhase: CainiaoIdentityPhase = .loading
     @State private var cainiaoCertificationUnavailable = false
+    @State private var showingCainiaoPage = false
+    @State private var officialPageFailed = false
     private let blue = Color(red: 0.19, green: 0.49, blue: 0.96)
     private var validCode: String? {
         guard let identity, identity.expiresAt > now, authorized,
@@ -311,12 +342,21 @@ struct IdentityDetailPage: View {
                                 .font(.system(size: 52)).foregroundStyle(.secondary)
                             Text(!authorized ? "请先登录菜鸟账号" : "暂未获取菜鸟出库码")
                                 .font(.headline)
-                            if authorized && cainiaoCertificationUnavailable {
-                                Text("当前网页接口未识别到出库码认证，请暂用菜鸟官方 App。")
+                            if authorized {
+                                Text(officialPhase == .authorizationRequired
+                                     ? "包裹查询已授权，但菜鸟网页提示需要验证。请用上方默认账号在官方页面查看，如有提示请按页内指引操作。"
+                                     : cainiaoCertificationUnavailable
+                                        ? "当前账号的网页会话未获取出库码。请确认默认账号与菜鸟 App 中使用的账号一致。"
+                                        : "菜鸟网页暂未加载出库码，请稍后重试。")
                                     .font(.caption).foregroundStyle(.secondary)
                                     .multilineTextAlignment(.center)
-                            } else if authorized && officialPhase == .authorizationRequired {
-                                Text("官方网页需要独立验证，暂无法显示。")
+                                Button("打开菜鸟官方页面") {
+                                    officialPageFailed = false
+                                    showingCainiaoPage = true
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(fetching)
+                                Text("若网页仍未提供出库码，请使用菜鸟官方 App。")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             if !authorized {
@@ -328,7 +368,7 @@ struct IdentityDetailPage: View {
                                 .buttonStyle(.borderedProminent)
                             } else {
                                 Button("重新获取") { Task { await refresh() } }
-                                    .buttonStyle(.borderedProminent)
+                                    .buttonStyle(.bordered)
                                     .disabled(fetching)
                             }
                         }
@@ -461,7 +501,34 @@ struct IdentityDetailPage: View {
                 }.disabled(fetching)
             }
         }
-        .task { await refresh() }
+        .sheet(isPresented: $showingCainiaoPage, onDismiss: {
+            Task { await refresh() }
+        }) {
+            NavigationStack {
+                VStack(spacing: 8) {
+                    if officialPageFailed {
+                        Text("网页加载失败或跳转受限，请使用菜鸟官方 App。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if identityAccountID == ParcelAccounts.activeID(for: "cainiao"),
+                       identityGeneration == ParcelAccounts.syncGeneration(identityAccountID),
+                       ParcelAccounts.canSync("cainiao", accountID: identityAccountID) {
+                        CainiaoOfficialIdentityWebView(accountID: identityAccountID, interactive: true) { phase in
+                            officialPageFailed = phase == .failed || phase == .authorizationRequired
+                        }
+                    } else {
+                        Text("默认账号已变更，请关闭后重新获取。")
+                    }
+                }
+                .navigationTitle("菜鸟官方页面")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("关闭并刷新") { showingCainiaoPage = false }
+                    }
+                }
+            }
+        }
         .onAppear { Task { await refresh() } }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -488,7 +555,7 @@ struct IdentityDetailPage: View {
         } message: { Text(notice ?? "") }
     }
     @MainActor private func refresh() async {
-        guard !fetching else { return }
+        guard !fetching, !showingCainiaoPage else { return }
         let requestedAccountID = ParcelAccounts.activeID(for: platform)
         if platform == "cainiao" {
             cainiaoOfficialFallback = false
@@ -585,17 +652,18 @@ struct IdentityDetailPage: View {
     }
 }
 
-// The identity screen never performs login, verification or account binding.
+// The automatic preview is read-only. Interactive verification stays in the official page.
 enum CainiaoIdentityPhase: String {
     case loading, ready, authorizationRequired, failed
 }
 
 private struct CainiaoOfficialIdentityWebView: UIViewRepresentable {
     let accountID: String
+    var interactive = false
     let onPhase: (CainiaoIdentityPhase) -> Void
     private static let entry = URL(string: "https://page.cainiao.com/cn-app-web/identity-code/index.html#/")!
 
-    func makeCoordinator() -> Coordinator { Coordinator(onPhase: onPhase) }
+    func makeCoordinator() -> Coordinator { Coordinator(interactive: interactive, onPhase: onPhase) }
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = ParcelAccounts.websiteDataStore(for: accountID)
@@ -603,10 +671,14 @@ private struct CainiaoOfficialIdentityWebView: UIViewRepresentable {
         let web = WKWebView(frame: .zero, configuration: configuration)
         web.navigationDelegate = context.coordinator
         web.uiDelegate = context.coordinator
-        web.isUserInteractionEnabled = false
+        if interactive {
+            ParcelRunLog.record("菜鸟身份码", "用户打开官方验证页面")
+        } else {
+            web.isUserInteractionEnabled = false
+            ParcelRunLog.record("菜鸟身份码", "开始官方 H5 只读检查")
+            context.coordinator.start(web)
+        }
         web.load(URLRequest(url: Self.entry, cachePolicy: .reloadIgnoringLocalCacheData))
-        ParcelRunLog.record("菜鸟身份码", "开始官方 H5 只读检查")
-        context.coordinator.start(web)
         return web
     }
     func updateUIView(_ web: WKWebView, context: Context) {
@@ -672,7 +744,9 @@ private struct CainiaoOfficialIdentityWebView: UIViewRepresentable {
         private var stopped = false
         private var epoch = 0
 
-        init(onPhase: @escaping (CainiaoIdentityPhase) -> Void) {
+        private let interactive: Bool
+        init(interactive: Bool, onPhase: @escaping (CainiaoIdentityPhase) -> Void) {
+            self.interactive = interactive
             self.onPhase = onPhase
         }
         func stop() {
@@ -684,6 +758,7 @@ private struct CainiaoOfficialIdentityWebView: UIViewRepresentable {
             guard !stopped, phase != next else { return }
             phase = next
             onPhase(next)
+            if interactive { return }
             if next == .ready {
                 ParcelRunLog.record("菜鸟身份码", "官方条形码已就绪")
             } else if next == .authorizationRequired || next == .failed {
@@ -730,6 +805,10 @@ private struct CainiaoOfficialIdentityWebView: UIViewRepresentable {
         private func officialEntry(_ url: URL?) -> Bool {
             guard let url, url.scheme?.lowercased() == "https",
                   url.user == nil, url.password == nil, url.port == nil || url.port == 443 else { return false }
+            if interactive {
+                return ["page.cainiao.com", "login.taobao.com", "login.m.taobao.com",
+                        "passport.cainiao.com", "login.cainiao.com"].contains(url.host?.lowercased() ?? "")
+            }
             return url.host?.lowercased() == "page.cainiao.com" &&
                 url.path == "/cn-app-web/identity-code/index.html"
         }
@@ -751,7 +830,7 @@ private struct CainiaoOfficialIdentityWebView: UIViewRepresentable {
             }
             let allowed = officialEntry(action.request.url)
             decisionHandler(allowed ? .allow : .cancel)
-            if !allowed { report(.authorizationRequired) }
+            if !allowed { report(interactive ? .failed : .authorizationRequired) }
         }
         func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                      decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
@@ -760,7 +839,7 @@ private struct CainiaoOfficialIdentityWebView: UIViewRepresentable {
             let status = (response.response as? HTTPURLResponse)?.statusCode
             ParcelRunLog.record("菜鸟身份码", "H5 主页面 HTTP \(status.map { String($0) } ?? "未知")，\(allowed ? "允许" : "已拦截")")
             decisionHandler(allowed ? .allow : .cancel)
-            if !allowed { report(.authorizationRequired) }
+            if !allowed { report(interactive ? .failed : .authorizationRequired) }
         }
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                      for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? { nil }
@@ -1174,6 +1253,7 @@ struct HomeWidgetSettingsPage: View {
 }
 
 struct RefreshSettingsPage: View {
+    @AppStorage("native.refresh.mode") private var mode = RefreshPolicy.mode.rawValue
     @AppStorage("native.refresh.app") private var appMin = 15
     @AppStorage("native.bg.refresh.enabled") private var backgroundEnabled = true
     @AppStorage("native.bg.refresh.registration") private var registration = "尚未检查"
@@ -1190,12 +1270,28 @@ struct RefreshSettingsPage: View {
     var body: some View {
         Form {
             Section("前台自动同步") {
-                Stepper("刷新间隔：\(appMin) 分钟", value: $appMin, in: 5...120, step: 5)
-                Text("达到间隔时尝试同步；手动刷新不受此间隔限制。")
-                    .font(.footnote).foregroundStyle(.secondary)
+                Picker("刷新模式", selection: $mode) {
+                    Text("智能刷新").tag("smart")
+                    Text("固定间隔").tag("fixed")
+                    Text("仅手动刷新").tag("manual")
+                }
+                if mode == "fixed" {
+                    Stepper("刷新间隔：\(appMin) 分钟", value: $appMin, in: 5...120, step: 5)
+                } else if mode == "smart" {
+                    Text("派送中的订阅运单最快 5 分钟检查一次，待取件约 10 分钟，运输中约 30 分钟。网页订单至少间隔 30 分钟，暂无活跃包裹时每小时检查新单。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if mode == "manual" {
+                    Text("停止新的自动同步和后台申请。正在读取的任务会继续完成。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    Text("低电量模式下自动查询至少间隔 1 小时。下拉刷新仍可手动查询。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                NavigationLink("同步日志") { ParcelRunLogPage() }
             }
             Section("后台智能刷新") {
-                Toggle("允许后台刷新", isOn: $backgroundEnabled)
+                Toggle("允许后台刷新", isOn: $backgroundEnabled).disabled(mode == "manual")
                 Text("后台由 iOS 调度：小米、丰巢及已启用的运单查询服务可尝试运行，即使当前没有包裹也可发现新件。菜鸟与拼多多依赖 WebKit 会话，暂保留前台查询。低电量、系统限制和强制关闭 App 均可能暂停后台刷新。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
@@ -1210,11 +1306,16 @@ struct RefreshSettingsPage: View {
                 LabeledContent("最近结束", value: dateLabel(lastFinished))
                 LabeledContent("最近结果", value: lastResult)
                 Button("重新申请后台刷新") { ParcelBackgroundRefresh.scheduleNext() }
-                    .disabled(!backgroundEnabled)
+                    .disabled(!backgroundEnabled || mode == "manual")
                 Text("最早申请时间不是系统承诺的执行时间。").font(.footnote).foregroundStyle(.secondary)
             }
         }
         .navigationTitle("刷新频率")
+        .onChange(of: mode) { _, value in
+            if value == "manual" { NativeWebAutoSync.shared.removeAutomaticJobs() }
+            ParcelBackgroundRefresh.scheduleNext()
+            ParcelStore.shared.persist()
+        }
         .onChange(of: backgroundEnabled) { _, enabled in
             if enabled { ParcelBackgroundRefresh.scheduleNext() }
             else { ParcelBackgroundRefresh.cancelScheduled() }

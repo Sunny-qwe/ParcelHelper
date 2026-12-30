@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
-const source = fs.readFileSync("App/NativeSettings.swift","utf8");
+const source = fs.readFileSync("App/NativeSettings.swift","utf8").replaceAll("\r\n", "\n");
 const script = source.match(/static let phaseJS = #"""\n([\s\S]*?)\n\s*"""#/)[1];
 const origin = "https://page.cainiao.com";
 const location = {origin, pathname:"/cn-app-web/identity-code/index.html",href:origin+"/cn-app-web/identity-code/index.html#/"};
@@ -33,4 +33,6 @@ assert.ok(!accounts.includes("cainiaoIdentityAccount"));
 assert.ok(source.includes("web.isUserInteractionEnabled = false"));
 assert.ok(!source.includes("case loading, ready, taobaoReady"));
 assert.ok(source.includes("cainiaoCertificationUnavailable"));
+assert.ok(source.includes("CainiaoOfficialIdentityWebView(accountID: identityAccountID, interactive: true)"));
+assert.match(source,/if interactive \{[^{}]*\} else \{[^{}]*context\.coordinator\.start\(web\)/);
 console.log("PASS: Cainiao identity display phases and authentication isolation");
