@@ -136,24 +136,32 @@ import UIKit
             let source = parcel.source ?? ""
             let key = "native.subscription.at." + parcel.uuid
             let stalePdd = source == "pdd" && PddAccountProtection.webAccessAllowed &&
-                parcel.needsRouteRefresh() && parcel.trackingAccountIDs.contains { id in
+                (force || parcel.needsRouteRefresh()) && parcel.trackingAccountIDs.contains { id in
                     ParcelAccounts.canSync("pdd", accountID: id) &&
                     UserDefaults.standard.double(forKey: "native.sync.retryAfter.pdd." + id) <= Date().timeIntervalSince1970
                 }
-            guard !(parcel.mailNo ?? "").isEmpty, stalePdd ||
+            let linked = parcel.trackingAccountIDs
+            let enrich = linked.count > 1 && (force || parcel.needsRouteRefresh()) &&
+                linked.contains { ParcelAccounts.canSync("taobao", accountID: $0) || ParcelAccounts.canSync("pdd", accountID: $0) }
+            guard !(parcel.mailNo ?? "").isEmpty, enrich || stalePdd ||
                   ["clipboard", "kdniao", "kuaidi100", "public", "publictracking", "manual", ""].contains(source) ||
                   (source == "jd" && fallbackAvailable) else { return false }
             let state = ForegroundPolicy.activity(parcel)
             return state != .idle &&
-                ForegroundPolicy.due(UserDefaults.standard.double(forKey: key), after: force ? 30 : ForegroundPolicy.delay(state))
+                ForegroundPolicy.due(UserDefaults.standard.double(forKey: key), after: force ? 0 : ForegroundPolicy.delay(state))
         }.sorted {
-            UserDefaults.standard.double(forKey: "native.subscription.at." + $0.uuid) <
+            if $0.isPending != $1.isPending { return $0.isPending }
+            return UserDefaults.standard.double(forKey: "native.subscription.at." + $0.uuid) <
             UserDefaults.standard.double(forKey: "native.subscription.at." + $1.uuid)
         }
         var updated = 0
         var queried = false
         var fresh = false
-        for parcel in candidates.prefix(3) {
+        // Candidates already rotate by last attempt, including failed lookups.
+        let batch = SyncBatch.select(candidates, limit: force ? 6 : 3, round: 0) {
+            $0.isPending ? 0 : 1
+        }
+        for parcel in batch {
             guard !Task.isCancelled, let mail = parcel.mailNo else { break }
             let key = "native.subscription.at." + parcel.uuid
             guard UIApplication.shared.applicationState == .active, force || RefreshPolicy.mode != .manual else { break }
@@ -168,6 +176,10 @@ import UIKit
                 }) else { continue }
                 let previous = current
                 TrackMerge.apply(to: &current, nodes: found.nodes, summary: found.latest, summaryStatus: found.summaryStatus)
+                if current.isPending && current.displayCode.isEmpty && !found.pickupCode.isEmpty {
+                    current.code = found.pickupCode
+                    current.codes = Array(([found.pickupCode] + current.codes).prefix(3))
+                }
                 if !found.company.isEmpty { current.trackCompany = found.company }
                 if !found.shipperCode.isEmpty { current.shipperCode = found.shipperCode }
                 if !found.isCached {
@@ -208,7 +220,7 @@ import UIKit
             defer { SyncProgress.shared.advance() }
             do {
                 let result = try await NativeParcelSync.run(job.platform, force: force, accountID: job.account)
-                SyncProgress.shared.outcome(true)
+                SyncProgress.shared.outcome(result.errors.isEmpty)
                 reports.append(job.name + " · " + result.description)
             } catch let skip as NativeSyncDeferred {
                 if force { reports.append(job.name + " · " + skip.reason) }
@@ -222,6 +234,7 @@ import UIKit
     }
 
     private static func performRefresh(force: Bool) async -> [String] {
+        async let subscriptions = refreshSubscriptions(force: force)
         var lanes = [[Job](), [Job]()]
         let defaults = UserDefaults.standard
         for id in NativeParcelSync.platforms {
@@ -253,11 +266,11 @@ import UIKit
         let (firstReports, secondReports) = await (first, second)
         var reports = firstReports + secondReports
         guard UIApplication.shared.applicationState == .active, force || RefreshPolicy.mode != .manual else { return reports }
-        let subscriptions = await refreshSubscriptions(force: force)
-        if subscriptions > 0 { reports.append("已更新订阅物流 \(subscriptions) 件") }
+        let subscriptionCount = await subscriptions
+        if subscriptionCount > 0 { reports.append("已更新订阅物流 \(subscriptionCount) 件") }
         if force || !reports.isEmpty {
             ParcelBackgroundRefresh.scheduleNext()
-            ParcelRunLog.record("前台同步", "原生查询结束，账号 \(left.count + right.count) 个，订阅更新 \(subscriptions) 件")
+            ParcelRunLog.record("前台同步", "原生查询结束，账号 \(left.count + right.count) 个，订阅更新 \(subscriptionCount) 件")
         }
         return reports
     }
@@ -267,7 +280,7 @@ import UIKit
     private static var active: Task<[String], Never>?
     static func refreshAll() async -> [String] {
         if let active { return await active.value }
-        if SyncProgress.shared.collecting { return ["网页订单仍在同步，未重复提交。"] }
+        // Per-account queue ownership coalesces running jobs while allowing interrupted ones to retry.
         let worker = Task { @MainActor () -> [String] in
             SyncProgress.shared.startManual()
             defer {
@@ -277,7 +290,7 @@ import UIKit
             let web = NativeWebAutoSync.shared
             var queued = 0
             async let native = NativeHomeRefresh.refresh(force: true)
-            for platform in NativeWebAutoSync.platforms {
+            for platform in NativeWebAutoSync.prioritizedPlatforms {
                 if platform == "pdd" && !PddAccountProtection.webAccessAllowed { continue }
                 for account in await ParcelAccounts.authorizedAccounts(for: platform) {
                     if await web.request(platform, force: true, accountID: account.id) {

@@ -75,6 +75,18 @@ enum ShipmentImport {
         return now.timeIntervalSince(last) > 30 * 86400
     }
 
+    static func genericTransit(_ text: String) -> Bool {
+        ["运输中", "TRANSIT", "IN_TRANSIT", "TRANSPORT"].contains(
+            text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())
+    }
+
+    static func movingEvidence(_ text: String) -> Bool {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !["未发货", "未揽收", "等待揽收", "待揽收", "暂无物流", "取消", "作废"].contains(where: value.contains) else { return false }
+        return ["ACCEPT", "GOT", "TRANSPORT", "TRANSIT", "IN_TRANSIT", "DELIVERING", "DELIVERY", "DISPATCH"].contains(value)
+            || ["已揽收", "已揽件", "已收件", "运输中", "派送中", "派件中", "配送中", "已发往", "已到达", "已离开", "正在派送", "已装车", "已发车"].contains(where: value.contains)
+    }
+
     static func cainiaoState(raw: String, label: String, station: Bool,
                              signed: Date?) -> TrackingStatus? {
         if Parcel.confirmsRecipientPickup(label) || label == "已取件" { return .picked }
@@ -165,6 +177,39 @@ enum TrackMerge {
             }
         }.map(\.element)
     }
+    static func lockerCode(_ value: String) -> String? {
+        let pattern = #"^(?:[A-Za-z0-9]{1,4}区[ \t]*)?[0-9]{1,4}号柜[ \t]*[0-9]{4,8}$"#
+        guard value.count <= 24, value.range(of: pattern, options: .regularExpression) != nil else { return nil }
+        return value.filter { !$0.isWhitespace }
+    }
+
+    // Search only the latest uninterrupted pickup leg. An older station may reuse a code.
+    static func pickupInRoute(_ nodes: [TrackNode]) -> String? {
+        var station: String?
+        for node in nodes.prefix(10) {
+            let text = node.text
+            guard !ShipmentImport.cancelledWaybill(text), !ShipmentImport.reverseShipment(text),
+                  !Parcel.confirmsRecipientPickup(text), !Parcel.confirmsFinalDelivery(text),
+                  Parcel.trackingStatus(text, reported: node.status) == .pending ||
+                    (node.status == nil && text.contains("凭取件码")) else { break }
+            if let name = text.range(of: #"[^【】\[\]，。,:：\s]{1,28}(?:驿站|代收点|快递柜|自提点|自提柜|快递超市|取件点)"#, options: .regularExpression) {
+                let current = String(text[name])
+                if let station, station != current { break }
+                station = current
+            }
+            guard let marker = text.range(of: #"(?:取件码|提货码|取货码|自提码|取件密码|开箱码)(?:为|是)?[：:\s【\[（(]*"#, options: .regularExpression) else { continue }
+            let rest = String(text[marker.upperBound...])
+            if let range = rest.range(of: #"^(?:[A-Za-z0-9]{1,4}区[ \t]*)?[0-9]{1,4}号柜[ \t]*[0-9]{4,8}(?![A-Za-z0-9_-])"#, options: .regularExpression),
+               let code = lockerCode(String(rest[range])) { return code }
+            guard let match = rest.range(of: #"^[A-Za-z0-9][A-Za-z0-9_-]{2,15}(?![A-Za-z0-9_-])"#, options: .regularExpression) else { continue }
+            let code = String(rest[match])
+            guard code.contains(where: { $0.isNumber }), !code.hasSuffix("-"),
+                  !code.allSatisfy({ $0.isNumber }) || code.count <= 8 else { continue }
+            return code
+        }
+        return nil
+    }
+
     static func apply(to parcel: inout Parcel, nodes: [TrackNode], summary: String,
                       summaryStatus: TrackingStatus? = nil, preferIncomingOnTie: Bool = false) {
         let old = ordered(parcel.trackNodes)
@@ -199,6 +244,11 @@ enum TrackMerge {
            Parcel.isStationArrival(summary),
            parcel.canUseStationSummary(latest(parcel.trackNodes)) {
             parcel.trackLatest = summary
+        }
+        if parcel.displayCode.isEmpty, parcel.isPending,
+           let code = pickupInRoute(parcel.trackNodes), code != parcel.mailNo {
+            parcel.code = code
+            if !parcel.codes.contains(code) { parcel.codes = Array(([code] + parcel.codes).prefix(3)) }
         }
     }
 }
@@ -346,6 +396,16 @@ struct Parcel: Codable, Identifiable, Hashable {
             !Self.confirmsRecipientPickup(text) && !Self.isReturn(text)
     }
 
+    // Rotate within each group so failed lookups cannot monopolize a short foreground session.
+    static func prioritizedRoutes(_ parcels: [Parcel], lastAttempt: (Parcel) -> Double) -> [Parcel] {
+        parcels.filter { $0.isTransit || $0.isPending }.sorted { a, b in
+            if a.isTransit != b.isTransit { return a.isTransit }
+            let first = lastAttempt(a), second = lastAttempt(b)
+            if first != second { return first < second }
+            return (a.trackUpdatedAt ?? 0) < (b.trackUpdatedAt ?? 0)
+        }
+    }
+
     func needsRouteRefresh(at now: Date = Date()) -> Bool {
         guard isTransit || isPending else { return false }
         guard let updated = trackUpdatedAt else { return true }
@@ -460,7 +520,7 @@ struct Parcel: Codable, Identifiable, Hashable {
         return status ?? summary ?? (signedText(text) ? .signed : nil)
     }
 
-    enum Lifecycle { case picked, signed, pending, transit, returned, exception, closed }
+    enum Lifecycle { case picked, signed, pending, transit, returned, exception, closed, unknown }
     var lifecycle: Lifecycle {
         if pickedByUser || status == 2 { return .picked }
         if let closed, !closed.isEmpty { return .closed }
@@ -477,6 +537,10 @@ struct Parcel: Codable, Identifiable, Hashable {
             !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             $0.caseInsensitiveCompare(mailNo ?? "") != .orderedSame
         }) { return .pending }
+        // Older snapshots could contain a waybill with no evidence of movement.
+        // Keep it available for a later refresh without inflating transit totals.
+        if (source ?? srcApp?.id) == "cainiao", trackNodes.isEmpty,
+           !ShipmentImport.movingEvidence(trackLatest ?? "") { return .unknown }
         return .transit
     }
     enum ListGroup: Int { case transit = 1, pending, completed, other }
@@ -485,7 +549,7 @@ struct Parcel: Codable, Identifiable, Hashable {
         case .transit: return .transit
         case .pending: return .pending
         case .picked, .signed: return .completed
-        case .closed, .returned, .exception: return .other
+        case .closed, .returned, .exception, .unknown: return .other
         }
     }
     var isSigned: Bool { lifecycle == .signed }
@@ -493,6 +557,7 @@ struct Parcel: Codable, Identifiable, Hashable {
     var displayStatus: String {
         switch lifecycle {
         case .picked: return "已取件"
+        case .unknown: return "暂无物流"
         case .closed: return closed ?? "已关闭"
         case .returned: return "退回中"
         case .exception: return "物流异常"
@@ -505,7 +570,7 @@ struct Parcel: Codable, Identifiable, Hashable {
     var isTransit: Bool { lifecycle == .transit }
     var isOtherStatus: Bool {
         switch lifecycle {
-        case .closed, .returned, .exception: return true
+        case .closed, .returned, .exception, .unknown: return true
         default: return false
         }
     }
@@ -627,7 +692,7 @@ enum ParcelStatistics {
                 }
             }
             switch state {
-            case .closed, .returned, .exception: continue
+            case .closed, .returned, .exception, .unknown: continue
             default: break
             }
             let timing = parcel.routeTiming(using: &kinds)
@@ -706,5 +771,62 @@ enum StationMatcher {
             if score > (best?.1 ?? 0) { best = (s, score) }
         }
         return best?.0
+    }
+}
+
+// Reserve a slot per nonempty class before filling the remaining slots in priority order.
+// Rotating inside each class avoids starving new orders behind a full active queue.
+enum SyncBatch {
+    static func select<T>(_ items: [T], limit: Int, round: Int, rank: (T) -> Int) -> [T] {
+        guard limit > 0, !items.isEmpty else { return [] }
+        let groups = Dictionary(grouping: items, by: rank)
+        let keys = groups.keys.sorted()
+        let turn = max(0, round)
+        if keys.count > limit {
+            return (0..<limit).map { i in
+                let group = groups[keys[(turn % keys.count + i) % keys.count]]!
+                return group[(turn / keys.count) % group.count]
+            }
+        }
+        var spare = limit - keys.count
+        var result: [T] = []
+        for key in keys {
+            guard let group = groups[key] else { continue }
+            let size = min(group.count, spare + 1)
+            spare -= size - 1
+            let start = (turn % group.count) * size % group.count
+            for i in 0..<size { result.append(group[(start + i) % group.count]) }
+        }
+        return result
+    }
+
+    static func next(_ round: Int) -> Int {
+        round < 0 || round == Int.max ? 0 : round + 1
+    }
+}
+
+enum AccountQueryState: String {
+    case waiting = "已登录，尚未验证查询"
+    case verified = "最近一次查询成功"
+    case partial = "查询未完成，已保留有效结果"
+    case limited = "平台限制访问，请稍后再试"
+    case challenge = "需要完成平台安全验证"
+    case expired = "登录已失效，请重新登录"
+    case unavailable = "查询暂不可用，已保留登录信息"
+
+    static func web(failure: String?, captured: Bool) -> Self {
+        guard let failure else { return .verified }
+        if failure.contains("平台限制访问") { return .limited }
+        if ["需要安全验证", "要求官方安全验证", "完成平台安全验证", "需要官方安全验证"].contains(where: failure.contains) { return .challenge }
+        if ["会话已失效", "登录已过期", "需要重新登录", "请先登录"].contains(where: failure.contains) { return .expired }
+        return captured ? .partial : .unavailable
+    }
+
+    static func key(_ platform: String, _ account: String) -> String {
+        "native.query.state." + platform + "." + account
+    }
+
+    func save(_ platform: String, _ account: String) {
+        UserDefaults.standard.set(rawValue, forKey: Self.key(platform, account))
     }
 }

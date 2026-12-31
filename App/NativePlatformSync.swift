@@ -22,6 +22,33 @@ enum NativeSyncError: LocalizedError {
         }
     }
 }
+// A detail endpoint can refuse a request after the list succeeded. Stop further
+// transport calls for the same account, even when an optional lookup catches the error.
+struct ProviderCooldown {
+    let key: String
+
+    init(_ platform: String, _ account: String) {
+        key = "native.provider.limited." + platform + "|" + account
+    }
+
+    var active: Bool { UserDefaults.standard.double(forKey: key) > Date().timeIntervalSince1970 }
+
+    func check() throws {
+        try Task.checkCancellation()
+        if active { throw NativeSyncError.unavailable(AccountQueryState.limited.rawValue) }
+    }
+
+    func limit() -> NativeSyncError {
+        UserDefaults.standard.set(Date().timeIntervalSince1970 + 600, forKey: key)
+        return .unavailable(AccountQueryState.limited.rawValue)
+    }
+
+    func checkHTTP(_ status: Int) throws {
+        if status == 429 || status == 403 { throw limit() }
+        if status == 401 { throw NativeSyncError.noLogin("账号登录已过期，请重新登录") }
+    }
+}
+
 struct NativeSyncParcel: Sendable {
     var source: String
     var accountID: String = ""
@@ -40,6 +67,7 @@ struct NativeSyncParcel: Sendable {
     var summaryStatus: TrackingStatus? = nil
     var tracks: [TrackNode] = []
     var arrived: Bool = false
+    var emptyCainiaoDetail = false
     var providerEvent: Date? = nil
     var orderDate: Date? = nil
     var arrivalTime: Double? = nil
@@ -74,6 +102,11 @@ enum SyncJSON {
         let s = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return (8...40).contains(s.count) &&
                s.range(of: #"^[A-Za-z0-9-]+$"#, options: .regularExpression) != nil
+    }
+    // Distinguish a successful, explicitly empty payload from a failed request.
+    static func emptyCainiaoDetail(_ item: [String: Any]) -> Bool {
+        guard let rows = item["detailList"] as? [Any], rows.isEmpty else { return false }
+        return first(item, ["status", "packageStatus", "latestStatus", "logisticsStatus"]).isEmpty
     }
     static func cainiaoPickup(station: [String: Any], feature: [String: Any]) -> String {
         for key in ["authCode", "auth_code", "showPickupCode", "show_pickup_code", "pickUpCode", "pickupCode"] {
@@ -155,7 +188,7 @@ enum SyncJSON {
         ]
     }
     static func request(_ url: URL, method: String = "GET", headers: [String: String], body: Data? = nil,
-                        identityDiagnostics: Bool = false) async throws -> ([String: Any], HTTPURLResponse) {
+                        cooldown: ProviderCooldown, identityDiagnostics: Bool = false) async throws -> ([String: Any], HTTPURLResponse) {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 18)
         req.httpMethod = method
         req.httpBody = body
@@ -167,6 +200,7 @@ enum SyncJSON {
         let data: Data
         let response: URLResponse
         do {
+            try cooldown.check()
             (data, response) = try await URLSession.shared.data(for: req)
         } catch {
             if identityDiagnostics {
@@ -190,10 +224,8 @@ enum SyncJSON {
             ParcelRunLog.record("菜鸟身份码", "MTOP HTTP \(http.statusCode)，响应体 \(data.count) 字节",
                                 elapsed: Date().timeIntervalSince(started))
         }
+        try cooldown.checkHTTP(http.statusCode)
         guard (200..<300).contains(http.statusCode) else {
-            if http.statusCode == 401 || http.statusCode == 403 {
-                throw NativeSyncError.noLogin("账号会话失效或访问受限（HTTP \(http.statusCode)）")
-            }
             throw NativeSyncError.unavailable("请求失败（HTTP \(http.statusCode)）")
         }
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -310,7 +342,33 @@ enum SyncJSON {
 
 @MainActor enum NativeParcelSync {
     static let platforms = ["pdd", "cainiao", "fengchao", "mi"]
-    // Throttle user-triggered refreshes too: no bursts into private endpoints.
+    @TaskLocal static var backgroundDiscovery = false
+
+    static func discover(_ platform: String, account: String) async throws {
+        let kind = platform == "cainiao" ? "taobao" : platform
+        let generation = ParcelAccounts.syncGeneration(account)
+        let key = platform + "|" + account
+        func allowed() -> Bool {
+            guard ParcelBackgroundRefresh.enabled, ParcelAccounts.canSync(kind, accountID: account),
+                  generation == ParcelAccounts.syncGeneration(account) else { return false }
+            if platform == "pdd" { return PddAccountProtection.webAccessAllowed && !PddSessionVault.token(for: account).isEmpty }
+            return platform == "cainiao" && (UserDefaults.standard.object(forKey: "native.platform.enabled.cainiao") as? Bool) != false
+        }
+        guard allowed(), activeJobs.insert(key).inserted else { throw NativeSyncDeferred(reason: "跳过后台查询") }
+        defer { activeJobs.remove(key) }
+        let rows = try await $backgroundDiscovery.withValue(true) {
+            if platform == "pdd" { return try await pddPackages(accountID: account, listOnly: true) }
+            var warnings: [String] = []
+            return try await cainiaoPackages(accountID: account, manual: false, warnings: &warnings, listOnly: true)
+        }
+        try Task.checkCancellation()
+        guard allowed() else { throw CancellationError() }
+        let baseline = UserDefaults.standard.bool(forKey: "native.sync.baseline." + platform + "." + account)
+        _ = merge(rows, notifyNewArrival: baseline)
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "native.bg.list." + key)
+        ParcelRunLog.record(platform, "后台列表读取完成，取得 \(rows.count) 件")
+    }
+
     static let minGap: TimeInterval = 30
     private static var activeJobs = Set<String>()
 
@@ -325,6 +383,8 @@ enum SyncJSON {
         let selected = accountID ?? ParcelAccounts.activeID(for: id)
         let generation = ParcelAccounts.syncGeneration(selected)
         guard id == "mi" || ParcelAccounts.canSync(id, accountID: selected) else { throw CancellationError() }
+        let cooldown = ProviderCooldown(id, selected)
+        if cooldown.active { throw NativeSyncDeferred(reason: AccountQueryState.limited.rawValue) }
         let job = id + "|" + selected
         guard activeJobs.insert(job).inserted else {
             throw NativeSyncDeferred(reason: "该账号已有同步任务")
@@ -347,51 +407,13 @@ enum SyncJSON {
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: key)
         do {
             let incoming: [NativeSyncParcel]
-            if id == "pdd" { incoming = try await pddPackages(accountID: selected) }
+            var warnings: [String] = []
+            if id == "pdd" { incoming = try await pddPackages(accountID: selected, manual: force) }
             else if id == "cainiao" {
-                var rows = try await cainiaoPackages(accountID: selected)
-                let seen = Set(rows.map { $0.mailNo.uppercased() })
-                // After official sign-off a parcel may disappear from the
-                // active package list. Check a small bounded set of existing
-                // uncollected parcels belonging to THIS account for a newer
-                // status; never interpret missing parcels as collected.
-                let candidates = ParcelStore.shared.snapshot.parcels.filter { parcel in
-                    let source = parcel.source ?? parcel.srcApp?.id ?? ""
-                    let mail = parcel.mailNo ?? ""
-                    let linked = parcel.linkedAccounts ?? []
-                    let belongs = linked.contains(selected) ||
-                        (linked.isEmpty && selected == ParcelAccounts.legacyID("taobao"))
-                    // A Taobao order may later merge with a Cainiao station
-                    // record for the same mail number. Keep that record
-                    // eligible for a Cainiao status recheck.
-                    return (source == "cainiao" || source == "taobao") && belongs &&
-                        (parcel.isPending || parcel.isTransit) &&
-                        SyncJSON.isMail(mail) && !seen.contains(mail.uppercased())
-                }.sorted { $0.uuid < $1.uuid }
-                let cursorKey = "native.cainiao.missingTrackCursor." + selected
-                let cursor = max(0, UserDefaults.standard.integer(forKey: cursorKey)) % max(1, candidates.count)
-                let batch = (candidates.dropFirst(cursor) + candidates.prefix(cursor)).prefix(3)
-                for parcel in batch {
-                    try Task.checkCancellation()
-                    guard let mail = parcel.mailNo,
-                          let detail = await cainiaoTrack(mail, accountID: selected),
-                          !detail.nodes.isEmpty || !detail.status.isEmpty else { continue }
-                    var updated = NativeSyncParcel(source: "cainiao")
-                    updated.accountID = selected
-                    updated.mailNo = mail
-                    updated.company = detail.company
-                    updated.tracks = detail.nodes
-                    updated.summaryStatus = detail.summaryStatus
-                    updated.latest = detail.status.isEmpty ?
-                        (detail.nodes.first?.text ?? "") : detail.status
-                    rows.append(updated)
-                }
-                try Task.checkCancellation()
-                UserDefaults.standard.set((cursor + batch.count) % max(1, candidates.count), forKey: cursorKey)
-                incoming = rows
+                incoming = try await cainiaoPackages(accountID: selected, manual: force, warnings: &warnings)
             }
             else if id == "fengchao" { incoming = try await NativeFengchao.packages(accountID: selected) }
-            else { incoming = try await NativeMiExpress.packages() }
+            else { incoming = try await NativeMiExpress.packages(manual: force) }
             let prepared = await Task.detached(priority: .utility) {
                 incoming.map { value in
                     var row = value
@@ -413,18 +435,25 @@ enum SyncJSON {
                     throw CancellationError()
                 }
             }
+            if cooldown.active { warnings.append(AccountQueryState.limited.rawValue) }
             let baselineKey = "native.sync.baseline." + id + "." + selected
             let hadBaseline = UserDefaults.standard.bool(forKey: baselineKey)
             let syncedAt = Date().timeIntervalSince1970
-            UserDefaults.standard.set(syncedAt, forKey: "native.home.lastRefresh")
+            if warnings.isEmpty { UserDefaults.standard.set(syncedAt, forKey: "native.home.lastRefresh") }
             let count = merge(prepared, notifyNewArrival: hadBaseline)
-            if count == 0 { ParcelStore.shared.publishWidgetTimestamp() }
-            UserDefaults.standard.set(true, forKey: baselineKey)
+            if warnings.isEmpty && count == 0 { ParcelStore.shared.publishWidgetTimestamp() }
+            if warnings.isEmpty { UserDefaults.standard.set(true, forKey: baselineKey) }
             let result = NativeSyncResult(
                 name: id == "pdd" ? "拼多多驿站包裹" : (id == "cainiao" ? "菜鸟" : (id == "fengchao" ? "丰巢" : "小米")),
-                found: incoming.count, imported: count, errors: [])
+                found: incoming.count, imported: count, errors: warnings)
             UserDefaults.standard.set(result.description, forKey: "native.sync.result." + id)
             UserDefaults.standard.set(result.description, forKey: "native.sync.result." + id + "." + selected)
+            let state: AccountQueryState = cooldown.active ? .limited : (warnings.isEmpty ? .verified : .partial)
+            state.save(id == "pdd" ? "pddStation" : id, selected)
+            guard warnings.isEmpty else {
+                UserDefaults.standard.set(syncedAt + 300, forKey: retryKey)
+                return result
+            }
             UserDefaults.standard.set(syncedAt, forKey: "native.sync.success." + id)
             UserDefaults.standard.set(syncedAt, forKey: "native.sync.success." + id + "." + selected)
             UserDefaults.standard.removeObject(forKey: retryKey)
@@ -445,14 +474,21 @@ enum SyncJSON {
             let failures = min(7, UserDefaults.standard.integer(forKey: failuresKey) + 1)
             UserDefaults.standard.set(failures, forKey: failuresKey)
             let isAuthFailure: Bool
+            var state: AccountQueryState = cooldown.active ? .limited : .unavailable
             if let nativeError = error as? NativeSyncError {
                 switch nativeError {
-                case .noLogin, .verify: isAuthFailure = true
+                case .noLogin:
+                    isAuthFailure = true
+                    state = .expired
+                case .verify:
+                    isAuthFailure = true
+                    state = .challenge
                 default: isAuthFailure = false
                 }
             } else {
                 isAuthFailure = false
             }
+            state.save(id == "pdd" ? "pddStation" : id, selected)
             let base = min(21_600.0, 300.0 * pow(2.0, Double(failures - 1)))
             let delay = isAuthFailure ? 24 * 3600.0 :
                 base * Double.random(in: 0.8...1.2)
@@ -476,6 +512,7 @@ enum SyncJSON {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: prefix, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let locker = TrackMerge.lockerCode(trimmed) { return locker }
         let garbage = ["needsms", "need sms", "none", "null", "undefined",
                        "待出码", "待生成", "暂无", "无", "--", "—", "/", "0"]
         guard !garbage.contains(trimmed.lowercased()),
@@ -560,8 +597,10 @@ enum SyncJSON {
                 newestNode?.status == .returned || signals.contains(where: ShipmentImport.reverseShipment) ||
                 row.tracks.contains { ShipmentImport.reverseShipment($0.text) })
             let completedPdd = row.source == "pdd" && ShipmentImport.pddCompleted(row.orderStatus)
+            let inactiveCN = row.source == "cainiao" && ["已拒收", "已退回", "已丢失"].contains(row.latest)
             let closure: String?
-            if cancelled { closure = "已取消" }
+            if inactiveCN { closure = row.latest }
+            else if cancelled { closure = "已取消" }
             else if reverse { closure = "退货物流" }
             else if completedPdd && !wasArrived && row.tracks.isEmpty { closure = "订单已完成" }
             else {
@@ -602,7 +641,7 @@ enum SyncJSON {
                           old.trackingAccountIDs.count <= 1,
                           old.retainedLocally != true else { continue }
                 }
-                if cancelled || reverse {
+                if cancelled || reverse || inactiveCN {
                     // Compare real event times, never the local refresh time.
                     if let existing = byMail ?? byOrder ?? priorStation,
                        let known = TrackMerge.latest(existing.trackNodes).flatMap({ TrackMerge.date($0.time) }),
@@ -629,6 +668,36 @@ enum SyncJSON {
             // Existing records still receive completed/signed tracking updates.
             let finishedOrder = ShipmentImport.finishedOrder(row.orderStatus)
                 || (row.orderStatus.contains("已签收") && !wasArrived)
+            if row.source == "cainiao", !wasArrived, row.tracks.isEmpty, trackingStatus == nil {
+                let generic = ShipmentImport.genericTransit(row.latest)
+                if row.emptyCainiaoDetail && (generic || !ShipmentImport.movingEvidence(row.latest)) {
+                    // Reclassify only an uncorroborated Cainiao placeholder.
+                    // Do not erase a real scan, a terminal state or another platform's data.
+                    if var old = byMail, old.source == "cainiao", old.isTransit,
+                       old.trackNodes.isEmpty, old.allOrderIDs.isEmpty, old.retainedLocally != true,
+                       ShipmentImport.genericTransit(old.trackLatest ?? ""),
+                       let index = mailIndex[normalizedMail] {
+                        old.trackLatest = nil
+                        working[index] = old
+                        pendingWrites.append(old)
+                        SyncProgress.shared.changed(old.uuid, new: false)
+                        changed += 1
+                        updated += 1
+                    }
+                    continue
+                }
+                if generic, previous?.lifecycle == .unknown { continue }
+                if previous != nil && !ShipmentImport.movingEvidence(row.latest) { continue }
+            }
+            if previous == nil && row.source == "cainiao" && !wasArrived {
+                let hasMovement = ShipmentImport.movingEvidence(row.latest) || ShipmentImport.movingEvidence(newestTrack)
+                let genericOnly = row.tracks.isEmpty && row.providerEvent == nil && row.company.isEmpty &&
+                    ["运输中", "TRANSIT", "IN_TRANSIT", "TRANSPORT"].contains(row.latest.uppercased())
+                if !hasMovement || genericOnly {
+                    historicalSkipped += 1
+                    continue
+                }
+            }
             if previous == nil && row.source == "pdd" && !wasArrived {
                 let active = ["已发货", "待收货", "运输中", "派送中", "配送中", "在途", "已揽收", "已揽件"]
                 let evidence = [row.orderStatus, row.latest, newestTrack].contains { label in
@@ -1056,7 +1125,8 @@ enum SyncJSON {
     static func lookupShipment(_ mail: String, source: String? = nil,
                                accountIDs: [String] = [],
                                pddLookups: [String: PddStationReference] = [:],
-                               newerThan: Date? = nil) async -> NativeTrackLookup? {
+                               newerThan: Date? = nil,
+                               onPddFailure: ((String, NativeSyncError) -> Void)? = nil) async -> NativeTrackLookup? {
         // A linked station may be the only source of the code, while a
         // different account or platform holds the complete route.
         let manual = source == nil || source == ""
@@ -1069,18 +1139,40 @@ enum SyncJSON {
         let firstPdd = source != "taobao" && source != "cainiao"
         var best: NativeTrackLookup?
         var bestDate: Date?
+        var pickup = ""
+        var scans: [TrackNode] = []
+        var contributors: [(String, String, Int)] = []
         for platform in (firstPdd ? ["pdd", "taobao"] : ["taobao", "pdd"]) {
             for id in (platform == "pdd" ? pdd : taobao).prefix(3) {
                 guard !Task.isCancelled else { return nil }
+                if platform == "taobao" && UserDefaults.standard.object(forKey: "native.platform.enabled.cainiao") as? Bool == false { continue }
+                let generation = ParcelAccounts.syncGeneration(id)
                 let result: NativeTrackLookup
                 if platform == "pdd" {
                     let ref = pddLookups[id]
-                    guard let detail = try? await pddTrack(mail, accountID: id,
-                        orderSN: ref?.orderSN ?? "", sourceType: ref?.sourceType ?? ""),
-                        !detail.nodes.isEmpty || detail.status != nil else { continue }
-                    result = NativeTrackLookup(mailNo: mail, company: detail.company,
-                        shipperCode: "", latest: detail.latest, nodes: detail.nodes,
-                        summaryStatus: detail.status, provider: "拼多多")
+                    do {
+                        let detail = try await pddTrack(mail, accountID: id,
+                            orderSN: ref?.orderSN ?? "", sourceType: ref?.sourceType ?? "")
+                        guard !detail.nodes.isEmpty || detail.status != nil || !detail.code.isEmpty else {
+                            throw NativeSyncError.badResponse("未返回可用轨迹")
+                        }
+                        result = NativeTrackLookup(mailNo: mail, company: detail.company,
+                            shipperCode: "", latest: detail.latest, nodes: detail.nodes,
+                            summaryStatus: detail.status ?? (detail.code.isEmpty ? nil : .pending), provider: "拼多多", pickupCode: detail.code)
+                    } catch {
+                        if Task.isCancelled { return nil }
+                        let failure = error as? NativeSyncError ?? .unavailable("请求失败")
+                        let phase: String
+                        switch failure {
+                        case .verify: phase = "需要官方验证"
+                        case .noLogin: phase = "登录会话无效"
+                        case .badResponse: phase = "返回为空、运单不匹配或解析失败"
+                        case .unavailable: phase = "请求失败或服务不可用"
+                        }
+                        ParcelRunLog.record("拼多多", "单件接口：" + phase, level: "警告")
+                        onPddFailure?(id, failure)
+                        continue
+                    }
                 } else {
                     guard let detail = await cainiaoTrack(mail, accountID: id),
                           !detail.nodes.isEmpty || !detail.status.isEmpty else { continue }
@@ -1088,12 +1180,13 @@ enum SyncJSON {
                         latest: detail.status.isEmpty ? (detail.nodes.first?.text ?? "") : detail.status,
                         nodes: detail.nodes, summaryStatus: detail.summaryStatus, provider: "菜鸟")
                 }
-                guard ParcelAccounts.canSync(platform, accountID: id) else { continue }
+                guard ParcelAccounts.canSync(platform, accountID: id), generation == ParcelAccounts.syncGeneration(id) else { continue }
+                contributors.append((platform, id, generation))
                 let date = TrackMerge.latest(result.nodes).flatMap { TrackMerge.date($0.time) }
-                // An unchanged scan from one account must not hide newer scans from another.
-                if !result.nodes.isEmpty, newerThan == nil || (date ?? .distantPast) > (newerThan ?? .distantPast) {
-                    return result
-                }
+                if !result.pickupCode.isEmpty && pickup.isEmpty { pickup = result.pickupCode }
+                scans.append(contentsOf: result.nodes)
+                // An unscoped manual search must not fan out after a useful hit.
+                if accountIDs.isEmpty && !result.nodes.isEmpty && (date ?? .distantPast) >= (newerThan ?? .distantPast) { return result }
                 if best == nil || (best?.nodes.isEmpty == true && !result.nodes.isEmpty) ||
                     (date ?? .distantPast) > (bestDate ?? .distantPast) {
                     best = result
@@ -1101,6 +1194,17 @@ enum SyncJSON {
                 }
             }
         }
-        return best
+        guard var combined = best, !Task.isCancelled,
+              contributors.allSatisfy({ ParcelAccounts.canSync($0.0, accountID: $0.1) &&
+                  ParcelAccounts.syncGeneration($0.1) == $0.2 }) else { return nil }
+        combined.nodes = TrackMerge.ordered(scans)
+        let latest = combined.nodes.first
+        let state = Parcel.trackingStatus(latest?.text ?? combined.latest, reported: latest?.status, summary: combined.summaryStatus)
+        if state == .picked || state == .signed || state == .delivered {
+            combined.pickupCode = ""
+        } else if combined.pickupCode.isEmpty && state == .pending {
+            combined.pickupCode = pickup
+        }
+        return combined
     }
 }

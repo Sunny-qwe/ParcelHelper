@@ -26,6 +26,27 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
         NativeWebAutoSync.shared.cancelAccount(accountID)
     }
 
+    static func resetQueryState(_ platform: String, account: String) {
+        let sources = platform == "taobao" ? ["taobao", "cainiao"] : (platform == "pdd" ? ["pdd", "pddStation"] : [platform])
+        for source in sources {
+            AccountQueryState.waiting.save(source, account)
+            // Clear stale authentication backoff, preserving the provider's hard cooldown.
+            let suffix = source + "." + account
+            for key in ["native.sync.retryAfter." + suffix, "native.sync.failures." + suffix,
+                        "native.web.retry." + suffix + ".after", "native.web.retry." + suffix + ".failures",
+                        "native.web.autosync.at." + suffix, "native.bg.list." + source + "|" + account] {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+            for prefix in ["native.sync.result.", "native.sync.success.", "native.shop.cursor.", "native.web.orderCursor."] {
+                UserDefaults.standard.removeObject(forKey: prefix + source + "." + account)
+            }
+            UserDefaults.standard.removeObject(forKey: "native.web.completed." + source + "|" + account)
+        }
+        if platform == "pdd" {
+            UserDefaults.standard.removeObject(forKey: "native.pdd.orders.result." + account)
+        }
+    }
+
     static func canonical(_ platform: String) -> String {
         platform == "cainiao" ? "taobao" : platform
     }
@@ -174,6 +195,9 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
         guard unlinking.insert(account.id).inserted else { return }
         defer { unlinking.remove(account.id) }
         invalidateSync(account.id)
+        if account.platform == "douyin" {
+            UserDefaults.standard.removeObject(forKey: DouyinMallSession.preference(account.id))
+        }
         // Capture selection BEFORE removing a UUID profile: after removal,
         // activeID() already falls back to legacy and loses this information.
         let wasDefault = activeID(for: account.platform) == account.id
@@ -201,11 +225,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
             try await WKWebsiteDataStore.remove(forIdentifier: uuid)
             write(saved.filter { $0.id != account.id })
         }
-        if ShopOrderReader.supports(account.platform) {
-            for key in ["native.sync.result.", "native.sync.success.", "native.shop.cursor."] {
-                UserDefaults.standard.removeObject(forKey: key + account.platform + "." + account.id)
-            }
-        }
+        resetQueryState(account.platform, account: account.id)
         ParcelStore.shared.removeImportedParcels(linkedTo: account.id, platform: account.platform)
         if wasDefault {
             // Prefer another genuinely authorized profile. Do not silently
@@ -617,6 +637,43 @@ private struct PddOfficialPhoneManager: UIViewRepresentable {
     }
 }
 
+private struct QueryStateLabel: View {
+    @AppStorage private var state: String
+    let label: String
+    init(_ platform: String, _ account: String, label: String = "") {
+        self.label = label
+        _state = AppStorage(wrappedValue: AccountQueryState.waiting.rawValue,
+                            AccountQueryState.key(platform, account))
+    }
+    var body: some View {
+        Text(label + state).font(.caption)
+            .foregroundStyle(state == AccountQueryState.verified.rawValue ? Color.green : Color.secondary)
+    }
+}
+
+private struct DouyinMallPermission: View {
+    let accountID: String
+    @AppStorage private var allowed: Bool
+
+    init(accountID: String) {
+        self.accountID = accountID
+        _allowed = AppStorage(wrappedValue: false, DouyinMallSession.preference(accountID))
+    }
+
+    var body: some View {
+        Toggle("授权此账号查询抖音商城", isOn: Binding(
+            get: { allowed },
+            set: { value in
+                allowed = value
+                AccountQueryState.waiting.save("douyin", accountID)
+                ParcelAccounts.invalidateSync(accountID)
+            }
+        ))
+        Text("开启后，原生请求将使用此抖音账号的登录凭据访问 ec.ecombdapi.com 和 ec.snssdk.com 的订单及物流接口。可随时关闭。开启后请点同步。")
+            .font(.caption).foregroundStyle(.secondary)
+    }
+}
+
 struct MultiAccountPage: View {
     @Environment(\.scenePhase) private var scenePhase
     let platformID: String
@@ -933,8 +990,10 @@ struct MultiAccountPage: View {
                       qrLoginAccount?.id == account.id else { return }
                 ParcelAccounts.select(draft.id, for: kind)
                 draftAccount = nil
-                notice = "账号已授权并添加，已设为默认账号。"
+                notice = "已保存登录信息并设为默认账号，等待订单查询验证。"
             }
+            ParcelAccounts.invalidateSync(account.id)
+            ParcelAccounts.resetQueryState(kind, account: account.id)
             if kind == "pdd" { PddAccountProtection.didAuthorize() }
             loginAccount = nil
             qrLoginAccount = nil
@@ -959,11 +1018,12 @@ struct MultiAccountPage: View {
                     .clipShape(RoundedRectangle(cornerRadius: 13))
                 VStack(alignment: .leading, spacing: 3) {
                     Text(account.nickname).font(.headline)
-                    Text(validAccounts.contains(account.id) ?
-                         "网页登录已授权" : "网页登录状态待验证")
-                        .font(.caption)
-                        .foregroundStyle(validAccounts.contains(account.id) ?
-                                         Color.green : Color.secondary)
+                    if validAccounts.contains(account.id) {
+                        QueryStateLabel(brandID, account.id, label: kind == "pdd" ? "购物订单 · " : "")
+                        if kind == "pdd" { QueryStateLabel("pddStation", account.id, label: "驿站 · ") }
+                    } else {
+                        Text("网页登录状态待验证").font(.caption).foregroundStyle(.secondary)
+                    }
                     // Read the timestamp of the platform currently shown.
                     let key = "native.sync.success." + brandID + "." + account.id
                     let cainiaoResult = UserDefaults.standard.string(
@@ -986,11 +1046,17 @@ struct MultiAccountPage: View {
                     Text("默认").font(.caption).foregroundStyle(.blue)
                 }
             }
+            if kind == "douyin" && validAccounts.contains(account.id) {
+                DouyinMallPermission(accountID: account.id)
+            }
             Divider()
             HStack(spacing: 10) {
                 Button {
                     if kind == "taobao" || ShopOrderReader.supports(kind) {
                         ParcelAccounts.invalidateSync(account.id)
+                    }
+                    if kind == "douyin" {
+                        UserDefaults.standard.removeObject(forKey: DouyinMallSession.preference(account.id))
                     }
                     loginAccount = account
                 } label: {

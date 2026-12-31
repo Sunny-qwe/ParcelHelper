@@ -9,6 +9,9 @@ import CryptoKit
             throw NativeSyncError.badResponse("请求参数编码失败")
         }
         let selected = accountID ?? ParcelAccounts.activeID(for: "taobao")
+        let generation = ParcelAccounts.syncGeneration(selected)
+        let cooldown = ProviderCooldown("cainiao", selected)
+        try cooldown.check()
         let gateway = URL(string: "https://h5api.m.taobao.com/h5/\(api.lowercased())/1.0/")!
         let traceIdentity = api.lowercased() == "mtop.cainiao.nbpickup.identitycode.get"
         func trace(_ event: String, level: String = "信息") {
@@ -54,7 +57,7 @@ import CryptoKit
             ]
             var headers = try WebCookieRequest.mtopHeaders(cookies: cookies)
             headers["Referer"] = "https://h5.m.taobao.com/"
-            let (result, response) = try await WebCookieRequest.request(components.url!, headers: headers, identityDiagnostics: traceIdentity)
+            let (result, response) = try await WebCookieRequest.request(components.url!, headers: headers, cooldown: cooldown, identityDiagnostics: traceIdentity)
             let returned = (result["ret"] as? [String])?.first ?? ""
             if traceIdentity {
                 // Fixed labels only. Never write the server's original error
@@ -73,6 +76,10 @@ import CryptoKit
             if returned.hasPrefix("SUCCESS") { return result }
             lastFailure = returned.isEmpty ? "MTOP 业务返回失败" : returned
             let failure = returned.uppercased()
+            if failure.contains("TRAFFIC_LIMIT") { throw cooldown.limit() }
+            if failure.contains("RGV587") || failure.contains("USER_VALIDATE") {
+                throw NativeSyncError.verify("菜鸟需要安全验证，请在官方页面完成验证")
+            }
             let recoverable = ["TOKEN_EMPTY", "TOKEN_EXPIRED", "TOKEN_EXOIRED",
                                "ILLEGAL_ACCESS", "SESSION_EXPIRED"]
                 .contains(where: { failure.contains($0) })
@@ -90,6 +97,7 @@ import CryptoKit
             let rotated = HTTPCookie.cookies(withResponseHeaderFields: headerFields,
                                               for: gateway)
             for cookie in rotated {
+                guard generation == ParcelAccounts.syncGeneration(selected), ParcelAccounts.canSync("taobao", accountID: selected) else { throw CancellationError() }
                 let domain = cookie.domain.lowercased()
                     .trimmingCharacters(in: CharacterSet(charactersIn: "."))
                 guard domain == "taobao.com" || domain.hasSuffix(".taobao.com") else { continue }
@@ -100,6 +108,7 @@ import CryptoKit
                 .value.components(separatedBy: "_").first ?? ""
             trace("网关续期响应：下发 Cookie \(rotated.count) 项，签名令牌\(newer.isEmpty ? "缺失" : newer == token ? "未变化" : "已更新")")
             if newer.isEmpty || newer == token {
+                if backgroundDiscovery { break }
                 trace("尝试现有 WebKit 网关续期")
                 // Bootstrap a fresh H5 token without ever displaying a login
                 // form. Never clear the user's persistent authorization data.
@@ -118,10 +127,11 @@ import CryptoKit
         throw NativeSyncError.unavailable("菜鸟 MTOP 请求失败：\(lastFailure)")
     }
 
-    static func cainiaoPackages(accountID: String) async throws -> [NativeSyncParcel] {
+    static func cainiaoPackages(accountID: String, manual: Bool, warnings: inout [String], listOnly: Bool = false) async throws -> [NativeSyncParcel] {
         var out: [NativeSyncParcel] = []
         let api = "mtop.cainiao.lpc.packageservice.queryPdsPackageDataList"
         var seen = Set<String>()
+        var positions: [String: Int] = [:]
         for page in 1...10 {
             try Task.checkCancellation()
             let json: [String: Any]
@@ -133,12 +143,18 @@ import CryptoKit
                 ], accountID: accountID)
             } catch {
                 guard !out.isEmpty, !Task.isCancelled else { throw error }
+                warnings.append("后续分页未完成，已保留本轮结果")
                 ParcelRunLog.record("菜鸟", "后续分页未完成，保留已获取的包裹", level: "警告")
                 break
             }
             let outer = SyncJSON.dict(json["data"])
             let body = SyncJSON.dict(outer["data"]).isEmpty ? outer : SyncJSON.dict(outer["data"])
-            let entries = SyncJSON.list(body["packages"])
+            guard let entries = body["packages"] as? [[String: Any]] else {
+                if out.isEmpty { throw NativeSyncError.badResponse("菜鸟未返回可识别的包裹列表") }
+                warnings.append("后续包裹列表格式异常")
+                break
+            }
+            let previousCount = seen.count
             for pkg in entries {
                 let mail = SyncJSON.first(pkg, ["mailNo", "mail_no"])
                 guard SyncJSON.isMail(mail) else { continue }
@@ -149,6 +165,7 @@ import CryptoKit
                 var parcel = NativeSyncParcel(source: "cainiao")
                 parcel.accountID = accountID
                 parcel.mailNo = mail
+                parcel.emptyCainiaoDetail = SyncJSON.emptyCainiaoDetail(pkg)
                 let carrier = SyncJSON.dict(pkg["cpInfo"])
                 let logistics = SyncJSON.dict(pkg["logisticsCompany"])
                 parcel.company = SyncJSON.first(pkg, ["cpName", "cp_name", "companyName",
@@ -165,15 +182,24 @@ import CryptoKit
                 parcel.code = SyncJSON.cainiaoPickup(station: station, feature: feature)
                 let raw = SyncJSON.first(pkg, ["logisticsStatus", "logistics_status", "packageStatus", "status"]).uppercased()
                 parcel.providerEvent = TrackMerge.date(SyncJSON.first(pkg, ["lastLogisticTime", "last_logistic_time", "statusTime"]))
-                let firstOccurrence = seen.insert(mail.uppercased()).inserted
-                if cainiaoCancelled(pkg) || cainiaoCancelled(feature) {
+                seen.insert(mail.uppercased())
+                let nestedCancellation = ["waybillInfo", "logisticsInfo", "packageInfo"].contains { key in
+                    let info = SyncJSON.dict(pkg[key])
+                    let number = SyncJSON.first(info, ["mailNo", "mail_no", "waybillNo"])
+                    return (number.isEmpty || Parcel.waybill(number) == Parcel.waybill(mail)) && cainiaoCancelled(info)
+                }
+                if cainiaoCancelled(pkg) || cainiaoCancelled(feature) || nestedCancellation {
                     // A later page can carry a cancellation for an earlier active row.
                     parcel.latest = "已取消"
                     out.append(parcel)
                     continue
                 }
-                guard firstOccurrence else { continue }
-                if ["REJECT", "RETURN", "LOST"].contains(raw) { continue }
+                if let terminal = ["REJECT": "已拒收", "RETURN": "已退回", "LOST": "已丢失"][raw] {
+                    parcel.latest = terminal
+                    parcel.code = ""
+                    out.append(parcel)
+                    continue
+                }
                 let label = SyncJSON.first(pkg, ["logisticsStatusDesc", "logistics_status_desc", "packageStatusDesc", "package_status_desc", "statusDesc", "status_desc",
                                                    "lastLogisticDetail", "last_logistic_detail"])
                 let status = label.isEmpty ? raw : label
@@ -195,26 +221,60 @@ import CryptoKit
                 } else {
                     parcel.code = ""
                 }
-                out.append(parcel)
+                if let index = positions[mail.uppercased()] {
+                    let old = out[index]
+                    if parcel.summaryStatus == .picked || parcel.summaryStatus == .signed ||
+                        (old.code.isEmpty && !parcel.code.isEmpty && old.summaryStatus != .signed &&
+                         old.summaryStatus != .picked && (old.station.isEmpty || parcel.station.isEmpty || old.station == parcel.station)) {
+                        if parcel.title.isEmpty { parcel.title = old.title }
+                        if parcel.company.isEmpty { parcel.company = old.company }
+                        if parcel.station.isEmpty { parcel.station = old.station }
+                        out[index] = parcel
+                    }
+                } else {
+                    positions[mail.uppercased()] = out.count
+                    out.append(parcel)
+                }
             }
+            if listOnly { break }
             let total = Int(SyncJSON.str(body["totalPage"])) ?? 1
+            if !entries.isEmpty && seen.count == previousCount && !entries.contains(where: { cainiaoCancelled($0) }) {
+                if out.isEmpty { throw NativeSyncError.badResponse("菜鸟列表未识别到运单号") }
+                warnings.append("分页重复或运单格式异常")
+                break
+            }
             if page >= total || entries.isEmpty { break }
+            if page == 10 { warnings.append("包裹列表超过本轮查询上限") }
         }
+        if listOnly { return out }
+        let completeList = warnings.isEmpty
+        let existing = ParcelStore.shared.snapshot.parcels.filter { parcel in
+            let accounts = parcel.linkedAccounts ?? []
+            let source = parcel.source ?? parcel.srcApp?.id
+            return (parcel.isTransit || parcel.isPending || parcel.lifecycle == .unknown) &&
+                (accounts.contains(accountID) || (accounts.isEmpty && (source == "cainiao" || source == "taobao")
+                    && accountID == ParcelAccounts.legacyID("taobao")))
+        }
+        let active = Set(existing.map { ($0.mailNo ?? "").uppercased() })
+        let pending = Set(existing.filter { $0.isPending }.map { ($0.mailNo ?? "").uppercased() })
         let candidates = out.indices.filter { index in
             let status = out[index].latest.uppercased()
-            if status == "已取消" { return false }
+            if ["已取消", "已拒收", "已退回", "已丢失"].contains(status) { return false }
             let reported = out[index].summaryStatus
             return ((reported == nil || reported == .pending) && !["已签收", "已取件"].contains(status)) ||
-                ParcelStore.shared.snapshot.parcels.contains { $0.mailNo == out[index].mailNo && !$0.isDone && !$0.isSigned }
+                active.contains(out[index].mailNo.uppercased())
         }
         let key = "native.cainiao.trackCursor." + accountID
         if !candidates.isEmpty {
-            let cursor = max(0, UserDefaults.standard.integer(forKey: key)) % candidates.count
-            let rotated = Array(candidates.dropFirst(cursor)) + Array(candidates.prefix(cursor))
-            var attempted = 0
-            for index in rotated.prefix(4) {
+            var failedDetails = 0
+            let round = UserDefaults.standard.integer(forKey: key)
+            let batch = SyncBatch.select(candidates, limit: manual ? 12 : 4, round: round) { index in
+                let mail = out[index].mailNo.uppercased()
+                if pending.contains(mail) || out[index].summaryStatus == .pending { return 0 }
+                return active.contains(mail) ? 1 : 2
+            }
+            for index in batch {
                 try Task.checkCancellation()
-                attempted += 1
                 if let detail = await cainiaoTrack(out[index].mailNo, accountID: accountID) {
                     if !detail.company.isEmpty { out[index].company = detail.company }
                     let listedStatus = out[index].summaryStatus
@@ -223,41 +283,47 @@ import CryptoKit
                         out[index].summaryStatus = detail.summaryStatus ?? out[index].summaryStatus
                     }
                     out[index].tracks = detail.nodes
+                    out[index].emptyCainiaoDetail = detail.empty || (out[index].emptyCainiaoDetail && detail.status.isEmpty && detail.nodes.isEmpty)
                     if useDetail, !detail.status.isEmpty {
                         out[index].latest = detail.status
                     } else if out[index].latest.isEmpty {
                         out[index].latest = TrackMerge.latest(detail.nodes)?.text ?? ""
                     }
+                } else {
+                    failedDetails += 1
                 }
             }
-            UserDefaults.standard.set((cursor + attempted) % candidates.count, forKey: key)
+            if failedDetails > 0 { warnings.append("\(failedDetails) 件未取得详情，保留已有物流") }
+            try Task.checkCancellation()
+            UserDefaults.standard.set(SyncBatch.next(round), forKey: key)
         }
-        // Cancelled shipments can disappear from the list. Absence alone proves nothing.
-        let missing = ParcelStore.shared.snapshot.parcels.filter { parcel in
-            guard let mail = parcel.mailNo, SyncJSON.isMail(mail), !seen.contains(mail.uppercased()),
-                  parcel.isPending || parcel.isTransit else { return false }
-            let accounts = parcel.linkedAccounts ?? []
-            return accounts.contains(accountID) || (accounts.isEmpty && parcel.source == "cainiao" &&
-                accountID == ParcelAccounts.legacyID("cainiao"))
-        }.sorted { $0.uuid < $1.uuid }
-        if !missing.isEmpty {
+        // One account-scoped queue for disappeared shipments, including merged Taobao orders.
+        let missing = existing.sorted { $0.uuid < $1.uuid }.filter { parcel in
+            guard let mail = parcel.mailNo, SyncJSON.isMail(mail) else { return false }
+            return seen.insert(mail.uppercased()).inserted
+        }
+        if !missing.isEmpty && completeList {
             let missingKey = "native.cainiao.missingCursor." + accountID
-            let start = max(0, UserDefaults.standard.integer(forKey: missingKey)) % missing.count
-            let batch = (missing.dropFirst(start) + missing.prefix(start)).prefix(2)
+            let round = UserDefaults.standard.integer(forKey: missingKey)
+            let batch = SyncBatch.select(missing, limit: manual ? 8 : 3, round: round) {
+                $0.isPending ? 0 : ($0.isTransit ? 1 : 2)
+            }
             for parcel in batch {
                 try Task.checkCancellation()
                 guard let mail = parcel.mailNo, let detail = await cainiaoTrack(mail, accountID: accountID),
-                      detail.status == "已取消" || detail.summaryStatus != nil || !detail.nodes.isEmpty else { continue }
+                      !detail.status.isEmpty || detail.summaryStatus != nil || !detail.nodes.isEmpty || detail.empty else { continue }
                 var row = NativeSyncParcel(source: "cainiao")
                 row.accountID = accountID
                 row.mailNo = mail
-                row.latest = detail.status
+                row.emptyCainiaoDetail = detail.empty
+                row.company = detail.company
+                row.latest = detail.status.isEmpty ? (detail.nodes.first?.text ?? "") : detail.status
                 row.summaryStatus = detail.summaryStatus
                 row.tracks = detail.nodes
                 out.append(row)
             }
             try Task.checkCancellation()
-            UserDefaults.standard.set((start + batch.count) % missing.count, forKey: missingKey)
+            UserDefaults.standard.set(SyncBatch.next(round), forKey: missingKey)
         }
         return out
     }
@@ -266,7 +332,7 @@ import CryptoKit
         if ["isCancelled", "isCanceled", "is_cancelled", "is_canceled", "waybillCancelled", "packageCanceled"]
             .contains(where: { ["true", "1"].contains(SyncJSON.str(record[$0]).lowercased()) }) { return true }
         let fields = ["waybillStatus", "waybillStatusDesc", "mailStatus", "mailStatusDesc",
-                      "logisticsStatus", "logistics_status", "packageStatus", "package_status",
+                      "orderStatus", "orderStatusDesc", "logisticsStatus", "logistics_status", "packageStatus", "package_status",
                       "status", "latestStatus", "action", "logisticsStatusDesc", "logistics_status_desc",
                       "packageStatusDesc", "package_status_desc", "statusDesc", "status_desc",
                       "standardDesc", "standerdDesc", "lastLogisticDetail", "last_logistic_detail"]
@@ -298,14 +364,26 @@ import CryptoKit
     // invalidate the rest of the order-list import.
     static func cainiaoTrack(
         _ mail: String, accountID: String? = nil
-    ) async -> (company: String, nodes: [TrackNode], status: String, summaryStatus: TrackingStatus?)? {
-        func parse(_ result: [String: Any]) -> (company: String, nodes: [TrackNode], status: String, summaryStatus: TrackingStatus?) {
+    ) async -> (company: String, nodes: [TrackNode], status: String, summaryStatus: TrackingStatus?, empty: Bool)? {
+        func parse(_ result: [String: Any]) -> (company: String, nodes: [TrackNode], status: String, summaryStatus: TrackingStatus?, empty: Bool) {
             let data = SyncJSON.dict(result["data"])
             let payload = SyncJSON.dict(data["data"]).isEmpty ? data : SyncJSON.dict(data["data"])
             var containers: [[String: Any]] = []
-            if let first = SyncJSON.list(payload["result"]).first { containers.append(first) }
+            let entries = SyncJSON.list(payload["result"])
+            if !entries.isEmpty {
+                let matching = entries.first { entry in
+                    let number = SyncJSON.first(entry, ["mailNo", "mail_no", "waybillNo"])
+                    return Parcel.waybill(number) == Parcel.waybill(mail) || (number.isEmpty && entries.count == 1)
+                }
+                guard let matching else { return ("", [], "", nil, false) }
+                containers.append(matching)
+            }
             let resultObject = SyncJSON.dict(payload["result"])
-            if !resultObject.isEmpty { containers.append(resultObject) }
+            if !resultObject.isEmpty {
+                let number = SyncJSON.first(resultObject, ["mailNo", "mail_no", "waybillNo"])
+                guard number.isEmpty || Parcel.waybill(number) == Parcel.waybill(mail) else { return ("", [], "", nil, false) }
+                containers.append(resultObject)
+            }
             containers.append(payload)
             containers.append(data)
             for container in Array(containers) {
@@ -342,7 +420,7 @@ import CryptoKit
                 if !nodes.isEmpty { break }
             }
             if containers.contains(where: cainiaoCancelled) {
-                return (company, nodes, "已取消", nil)
+                return (company, nodes, "已取消", nil, false)
             }
             // SIGN from the official Cainiao package-detail response means
             // signed/delivered, not necessarily collected by the recipient.
@@ -365,7 +443,10 @@ import CryptoKit
                 default: status = ""
                 }
             }
-            return (company, nodes, status, summaryStatus)
+            let empty = nodes.isEmpty && summaryStatus == nil &&
+                (raw.isEmpty || ShipmentImport.genericTransit(raw)) &&
+                containers.contains(where: SyncJSON.emptyCainiaoDetail)
+            return (company, nodes, status, summaryStatus, empty)
         }
 
         // A package status still has value without a timeline. Try to fill in
@@ -395,13 +476,14 @@ import CryptoKit
             ], accountID: accountID)
         if let alternate {
             let second = parse(alternate)
+            if second.empty && first?.status.isEmpty != false { return second }
             if !second.nodes.isEmpty || !second.status.isEmpty {
                 return (second.company.isEmpty ? first?.company ?? "" : second.company,
                         second.nodes, second.status.isEmpty ? first?.status ?? "" : second.status,
-                        second.summaryStatus ?? first?.summaryStatus)
+                        second.summaryStatus ?? first?.summaryStatus, false)
             }
         }
-        if let first, !first.status.isEmpty || !first.company.isEmpty { return first }
+        if let first, first.empty || !first.status.isEmpty || !first.company.isEmpty { return first }
         return nil
     }
 

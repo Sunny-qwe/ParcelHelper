@@ -3,18 +3,79 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../App/PddOrderSync.swift', import.meta.url), 'utf8');
-async function read(name, window = {}, innerText = '', pathname = '/orders.html', attrs = [], request = async () => null, origin = 'https://mobile.yangkeduo.com') {
+async function read(name, window = {}, innerText = '', pathname = '/orders.html', attrs = [], request = async () => null, origin = 'https://mobile.yangkeduo.com', targetMail = '') {
   const script = source.split('private static let ' + name + ' = #"""')[1].split('"""#')[0];
   const document = { body: { innerText }, querySelectorAll: selector =>
     selector === '[data-order-sn]' ? attrs.map(row => ({getAttribute: key => row[key]})) : [] };
   const api=source.split('private static let webAPI = #"""')[1].split('"""#')[0];
   window.top=window;
-  const context={window,document,location:{origin,pathname,href:origin+pathname+'?order_sn=261229-123456'},
+  const context={window,document,targetMail,location:{origin,pathname,href:origin+pathname+'?order_sn=261229-123456'},
     URL,AbortController,setTimeout,clearTimeout,allowFallback:true,checkSplit:true,orderSn:'261229-123456',
     fetch:async (url,options)=>({ok:true,json:()=>request(url,options)})};
   return JSON.parse(await vm.runInNewContext('(async()=>{'+api+script+'})()',context));
 }
+const cabinetScript=source.split('static let script = #"""')[1].split('"""#')[0];
+async function stationResponse(origin='https://mobile.yangkeduo.com'){
+  const location={origin,pathname:'/mdkd/package',href:origin+'/mdkd/package'};
+  const data={result:{combine_list:[{station_name:'兔喜',combine_track_list:[
+    {order_sn:'261229-123456',tracking_number:'zt123456789',pick_code:'取件码：2-34-567'},
+    {order_sn:'261229-123457',pick_code:'1-11-111',pickup_status:1},
+    {pick_code:'1-11-112',pickup_status:'2'},
+    {pick_code:'1-11-113',is_return:1},
+    {pick_code:'1-11-114',status_desc:'退货待取件'}
+  ]}]}};
+  const window={fetch:async()=>({ok:true,clone:()=>({json:async()=>data})})};
+  window.top=window;
+  vm.runInNewContext(cabinetScript,{window,location,URL});
+  await window.fetch('/proxy/api/api/express_trackbox/station/package');
+  await new Promise(resolve=>setImmediate(resolve));
+  return window.__phStationRows;
+}
+const hints=await stationResponse();
+assert.equal(hints.length,1);
+assert.equal(hints[0].code,'2-34-567');
+assert.equal(hints[0].mail,'ZT123456789');
+assert.equal(await stationResponse('https://example.org'),undefined);
+async function cabinet(mail,sn,origin='https://mobile.yangkeduo.com'){
+  const location={origin,pathname:'/goods_express.html',href:origin+'/goods_express.html?order_sn=261229-123456&tracking_number=SF123456789'};
+  const window={fetch:async()=>({ok:true,clone:()=>({json:async()=>({result:{code:'9-23-45',tracking_number:mail,order_sn:sn}})})})};
+  window.top=window;
+  vm.runInNewContext(cabinetScript,{window,location,URL});
+  await window.fetch('/proxy/api/express/cabinet/query');
+  await new Promise(resolve=>setImmediate(resolve));
+  return window.__phCabinet;
+}
+const matchingCabinet=await cabinet('SF123456789','261229-123456');
+assert.equal(matchingCabinet.code,'9-23-45');
+assert.equal(await cabinet('SF999999999','261229-123456'),undefined);
+assert.equal(await cabinet('SF123456789','261229-123457'),undefined);
+assert.equal(await cabinet('SF123456789','261229-123456','https://example.org'),undefined);
 const list = 'orderListJS', detail = 'packageDetailsJS';
+// Existing waybills use the original account's single detail page, never a sibling package.
+const existing = (store,origin='https://mobile.yangkeduo.com') =>
+  read(detail,{rawData:{store}},'运单号：SF123456789','/goods_express.html',[],async()=>null,origin,'SF123456789');
+const withBox=await read(detail,{__phCabinet:matchingCabinet,rawData:{store:{shipping:{trackingNumber:'SF123456789'}}}});
+assert.equal(withBox.pickupCode,'9-23-45');
+for(const code of ['2号柜123456','12号柜 123456','A区3号柜123456','1-2-3456','123456']){
+  const row=await existing({shipping:{trackingNumber:'SF123456789'},cabinetData:{code}});
+  assert.equal(row.pickupCode,code.replaceAll(' ',''));
+}
+const pcRoute=async traces=>existing({shipping:{trackingNumber:'SF123456789',traces}});
+const older={timestamp:1799999000,info:'待取件',pc:'1号柜111111'};
+const newer={timestamp:1800000000,info:'待取件',pc:'2号柜123456'};
+assert.equal((await pcRoute([older,newer])).pickupCode,'2号柜123456');
+assert.equal((await pcRoute([older,{...newer,info:'已取件'}])).pickupCode,'');
+assert.equal((await pcRoute([{...newer,trackingNumber:'SF999999999'}])).pickupCode,'');
+assert.equal((await pcRoute([{...newer,pc:'2号柜13800000000'}])).pickupCode,'');
+const sibling = {trackingNumber:'SF999999999',traces:[{info:'运输中'}]};
+assert.equal((await existing({shipping:sibling})).mailNo,'');
+assert.equal((await existing({shipping:{orderSn:'261229-123457',trackingNumber:'SF123456789'}})).mailNo,'');
+assert.equal((await existing({shipping:{trackingNumber:'SF123456789'}},'https://example.org')).mailNo,'');
+const matched = await existing({shipping:sibling, cabinetData:{code:'12-34'}, current:{orderSn:'261229-123456',
+  shipping:{trackingNumber:'SF123456789',traces:[{timestamp:1799999000,info:'已由【门口】签收'}]}}});
+assert.equal(matched.mailNo,'SF123456789');
+assert.equal(matched.pickupCode,'');
+assert.equal(matched.tracks[0].text,'已由【门口】签收');
 const result = await read(list, {
   rawData: {store: {orders: [{orderSn:'261229-123456', orderStatusDesc:'待收货'}]}},
   __INITIAL_STATE__: {orders: [{order_sn:'261229-123457', status_desc:'运输中'}]}

@@ -7,6 +7,7 @@ import Foundation
     var snapshot = Snapshot()
 }
 enum ParcelAccounts {
+    static func syncGeneration(_ id: String) -> Int { 0 }
     static func canSync(_ platform: String, accountID: String) -> Bool {
         platform == "pdd" ? ["buyer", "friend"].contains(accountID) : accountID == "shop"
     }
@@ -35,10 +36,19 @@ enum ParcelRunLog {
         calls.append((accountID ?? "") + ":" + (body?["order_sn"] as? String ?? "mail"))
         return body == nil ? [:] : response
     }
-    static func cainiaoTrack(_ mail: String, accountID: String) async ->
-        (company: String, nodes: [TrackNode], status: String, summaryStatus: TrackingStatus?)? {
-        calls.append(accountID)
-        return nil
+    static var pages: [[String: Any]] = []
+    static var primary: [String: Any] = [:]
+    static var alternate: [String: Any] = [:]
+    static func mtop(_ api: String, data: [String: Any], accountID: String?) async throws -> [String: Any] {
+        if api.contains("queryPdsPackageDataList") {
+            guard !pages.isEmpty else { throw NativeSyncError.unavailable("offline") }
+            return ["data": pages.removeFirst()]
+        }
+        if api.contains("packages.pid") {
+            calls.append(accountID ?? "")
+            return primary
+        }
+        return api.contains("queryalltrace") ? alternate : [:]
     }
 }
 
@@ -51,12 +61,82 @@ enum ParcelRunLog {
         let store = ParcelStore.shared
         let now = String(Int(Date().timeIntervalSince1970))
         let mail = "SF123456789"
+        precondition(AccountQueryState.web(failure: nil, captured: false) == .verified)
+        precondition(AccountQueryState.web(failure: "网络超时", captured: false) == .unavailable)
+        precondition(AccountQueryState.web(failure: "网络超时", captured: true) == .partial)
+        precondition(AccountQueryState.web(failure: "平台限制访问", captured: true) == .limited)
+        precondition(AccountQueryState.web(failure: "需要安全验证", captured: false) == .challenge)
+        precondition(AccountQueryState.web(failure: "会话已失效", captured: false) == .expired)
+        precondition(AccountQueryState.key("pdd", "a") != AccountQueryState.key("pddStation", "a"))
+        let cooldown = ProviderCooldown("cainiao", UUID().uuidString)
+        defer { UserDefaults.standard.removeObject(forKey: cooldown.key) }
+        do {
+            try cooldown.checkHTTP(401)
+            preconditionFailure()
+        } catch NativeSyncError.noLogin { }
+        precondition(!cooldown.active)
+        for status in [403, 429] {
+            do {
+                try cooldown.checkHTTP(status)
+                preconditionFailure()
+            } catch NativeSyncError.unavailable { }
+            precondition(cooldown.active && !ProviderCooldown("pdd", UUID().uuidString).active)
+            do {
+                try cooldown.check()
+                preconditionFailure()
+            } catch NativeSyncError.unavailable { }
+        }
+        let pool = Array(0..<45)
+        var covered = Set<Int>()
+        for turn in 0..<15 {
+            let batch = SyncBatch.select(pool, limit: 6, round: turn) { $0 / 15 }
+            precondition(batch.count == 6 && Set(batch).count == 6 && batch[0] < 15)
+            precondition(batch.contains { $0 >= 30 })
+            covered.formUnion(batch)
+        }
+        precondition(covered.count == pool.count && SyncBatch.next(Int.max) == 0)
+        var warnings: [String] = []
+        Sync.pages = [[:]]
+        do {
+            _ = try await Sync.cainiaoPackages(accountID: "shop", manual: true, warnings: &warnings)
+            preconditionFailure("missing packages accepted as an empty account")
+        } catch NativeSyncError.badResponse { }
+        let packages = (0..<9).map { ["mailNo": "SF12345678" + String($0)] }
+        for manual in [false, true] {
+            Sync.pages = [["packages": packages, "totalPage": 2]]
+            warnings = []
+            Sync.calls = []
+            let rows = try await Sync.cainiaoPackages(accountID: "shop", manual: manual, warnings: &warnings)
+            precondition(rows.count == 9 && warnings.count == 2)
+            precondition(Sync.calls.count == (manual ? 9 : 4))
+        }
+        Sync.calls = []
+        var disappeared = Parcel()
+        disappeared.mailNo = mail
+        disappeared.source = "taobao"
+        disappeared.linkedAccounts = ["shop"]
+        var foreign = disappeared
+        foreign.linkedAccounts = ["other"]
+        foreign.mailNo = "SF987654321"
+        store.snapshot.parcels = [disappeared, disappeared, foreign]
+        Sync.pages = [["packages": []]]
+        warnings = []
+        _ = try await Sync.cainiaoPackages(accountID: "shop", manual: true, warnings: &warnings)
+        precondition(warnings.isEmpty && Sync.calls == ["shop"])
+        store.snapshot = Snapshot()
+        Sync.calls = []
         Sync.item = ["jump_url": "https://example.invalid/?order_sn=station1&source_type=3",
                      "tracking_number": mail.lowercased(), "pick_code": "取件码：12-34",
                      "package_alias_line1": "驿站包裹"]
         Sync.response = ["data": ["shipping": ["trackingNumber": mail, "traceList": [
             ["timestamp": now, "content": "已签收"]
         ]]]]
+        Sync.calls = []
+        let preview = try await Sync.pddPackages(accountID: "friend", listOnly: true)
+        precondition(preview.first?.code == "12-34" && Sync.calls.isEmpty)
+        Sync.pages = [["packages": packages, "totalPage": 2]]
+        let listing = try await Sync.cainiaoPackages(accountID: "shop", manual: false, warnings: &warnings, listOnly: true)
+        precondition(listing.count == packages.count && Sync.calls.isEmpty)
         let rows = try await Sync.pddPackages(accountID: "friend")
         let station = rows[0]
         precondition(station.code == "12-34" && station.tracks.count == 1)
@@ -88,8 +168,13 @@ enum ParcelRunLog {
             let detail = await Sync.lookupShipment(mail, source: saved.source, accountIDs: saved.trackingAccountIDs,
                                                    pddLookups: saved.pddLookups)
             precondition(detail?.nodes.count == 1)
-            precondition(Sync.calls == (owner.source == "taobao" ? ["shop", "friend:station1"] : ["buyer:order2"]))
+            precondition(Sync.calls == (owner.source == "taobao" ? ["shop", "friend:station1"] : ["buyer:order2", "friend:station1"]))
         }
+        Sync.primary = ["data": ["result": ["mailNo": mail, "detailList": [["desc": "快件已发往上海", "time": "2025-01-01 12:00:00"]]]]]
+        let joined = await Sync.lookupShipment(mail, source: "pdd", accountIDs: ["buyer","shop"],
+            pddLookups: ["buyer": PddStationReference(orderSN: "order2", sourceType: "", hasPickupCode: false)])
+        precondition(joined?.nodes.count == 2 && joined?.nodes.first?.text == "已签收")
+        Sync.primary = [:]
         var other = station
         other.mailNo = "SF999999999"
         Sync.merge([other])
@@ -126,12 +211,50 @@ enum ParcelRunLog {
         let inactive = try await Sync.pddPackages(accountID: "friend")
         precondition(inactive.isEmpty)
         store.snapshot = Snapshot()
+        let failed = await Sync.cainiaoTrack(mail)
+        precondition(failed == nil)
+        Sync.primary = ["data": ["result": ["mailNo": mail, "status": "", "detailList": []]]]
+        let emptyDetail = await Sync.cainiaoTrack(mail)
+        precondition(emptyDetail?.empty == true)
+        Sync.alternate = ["data": ["detailList": [["desc": "已发往上海", "time": now]]]]
+        let alternateDetail = await Sync.cainiaoTrack(mail)
+        precondition(alternateDetail?.nodes.count == 1 && alternateDetail?.empty == false)
+        Sync.primary = [:]
+        Sync.alternate = [:]
         var cn = NativeSyncParcel(source: "cainiao")
         cn.accountID = "shop"
         cn.mailNo = mail
+        cn.latest = "等待揽收"
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels.isEmpty)
         cn.latest = "运输中"
         Sync.merge([cn])
+        precondition(store.snapshot.parcels.isEmpty)
+        cn.company = "测试快递"
+        Sync.merge([cn])
         precondition(store.snapshot.parcels.first?.isTransit == true)
+        precondition(!SyncJSON.emptyCainiaoDetail([:]))
+        cn.emptyCainiaoDetail = SyncJSON.emptyCainiaoDetail(["status": "", "detailList": []])
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels[0].lifecycle == .unknown)
+        precondition(store.snapshot.parcels[0].listGroup == .other)
+        cn.emptyCainiaoDetail = false
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels[0].lifecycle == .unknown)
+        cn.latest = "快件已发往上海"
+        cn.emptyCainiaoDetail = false
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels[0].isTransit)
+        cn.latest = ""
+        cn.emptyCainiaoDetail = true
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels[0].trackLatest == "快件已发往上海")
+        store.snapshot = Snapshot()
+        cn.latest = "运输中"
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels.isEmpty)
+        cn.emptyCainiaoDetail = false
+        Sync.merge([cn])
         cn.tracks = [TrackNode(time: now, text: "您的运单已取消")]
         Sync.merge([cn])
         precondition(store.snapshot.parcels.first?.closed == "已取消")
@@ -240,6 +363,81 @@ enum ParcelRunLog {
         precondition(Parcel.trackingStatus("已由指定地点签收") == .signed)
         precondition(!Parcel.confirmsDropoff("已由【门口】签收失败"))
         precondition(!Parcel.confirmsDropoff("已由【驿站】签收，请取件"))
+        // The native lookup must report an empty response to the foreground fallback.
+        Sync.response = [:]
+        var missingAccounts: [String] = []
+        let noRoute = await Sync.lookupShipment(mail, source: "pdd", accountIDs: ["buyer"],
+            onPddFailure: { account, error in
+                if case .badResponse = error { missingAccounts.append(account) }
+            })
+        precondition(noRoute == nil && missingAccounts == ["buyer"])
+        var pendingParcel = Parcel()
+        pendingParcel.arrivedAt = 1
+        let attempted = Parcel()
+        let waiting = Parcel()
+        let prioritized = Parcel.prioritizedRoutes([pendingParcel, doorstep, attempted, waiting]) {
+            $0.uuid == attempted.uuid ? 1 : 0
+        }
+        precondition(prioritized.map(\.uuid) == [waiting.uuid, attempted.uuid, pendingParcel.uuid])
+        precondition(Sync.normalizedCode("A区3号柜 123456") == "A区3号柜123456")
+        precondition(Sync.normalizedCode("2号柜13800000000").isEmpty)
+        precondition(TrackMerge.pickupInRoute([TrackNode(time: now, text: "待取件，取件码：2号柜123456")]) == "2号柜123456")
+        Sync.response = ["shipping": ["tracking_number": mail, "status_desc": "已签收", "traces": [
+            ["timestamp": "1799999000", "info": "待取件", "pc": "1号柜111111"],
+            ["timestamp": "1800000000", "info": "待取件", "pc": "2号柜123456"]
+        ]]]
+        let locker = try await Sync.pddTrack(mail, accountID: "buyer", orderSN: "order2")
+        precondition(locker.code == "2号柜123456" && locker.status == .pending)
+        Sync.response = ["shipping": ["tracking_number": mail, "traces": [
+            ["timestamp": "1800000000", "info": "已取件", "pc": "2号柜123456"]
+        ]]]
+        let collected = try await Sync.pddTrack(mail, accountID: "buyer", orderSN: "order2")
+        precondition(collected.code.isEmpty)
+        let recent = TrackNode(time: "1800000000", text: "【甲驿站】待取件")
+        let prior = TrackNode(time: "1799999000", text: "【甲驿站】待取件，取件码：1-23-456")
+        precondition(TrackMerge.pickupInRoute([recent, prior]) == "1-23-456")
+        precondition(TrackMerge.pickupInRoute([recent, TrackNode(time: "", text: "运输中"), prior]) == nil)
+        precondition(TrackMerge.pickupInRoute([TrackNode(time: "", text: "【乙驿站】待取件"), prior]) == nil)
+        precondition(TrackMerge.pickupInRoute([TrackNode(time: "", text: "待取件，取件码：13800000000")]) == nil)
+        store.snapshot = Snapshot()
+        var noCode = buyer
+        noCode.tracks = [recent, prior]
+        noCode.latest = recent.text
+        noCode.providerEvent = Date()
+        Sync.merge([noCode])
+        precondition(store.snapshot.parcels.first?.displayCode == "1-23-456")
+        store.snapshot = Snapshot()
+        noCode.tracks = [recent]
+        Sync.merge([noCode])
+        precondition(store.snapshot.parcels.first?.displayCode.isEmpty == true)
+        var supplement = cn
+        supplement.latest = "待取件"
+        supplement.summaryStatus = .pending
+        supplement.code = "2-34-567"
+        supplement.arrived = true
+        supplement.providerEvent = Date()
+        Sync.merge([supplement])
+        precondition(store.snapshot.parcels.count == 1)
+        precondition(store.snapshot.parcels.first?.displayCode == "2-34-567")
+        store.snapshot = Snapshot()
+        var lost = active
+        lost.latest = "已丢失"
+        lost.tracks = []
+        Sync.merge([active, lost, active])
+        precondition(store.snapshot.parcels.first?.closed == "已丢失")
+        store.snapshot = Snapshot()
+        Sync.merge([noCode])
+        Sync.item = ["order_sn":"order2","pick_code":"取件码：1-23-789"]
+        Sync.response = [:]
+        let hints = try await Sync.pddPackages(accountID: "buyer")
+        precondition(hints.first?.mailNo == mail && hints.first?.code == "1-23-789")
+        Sync.merge(hints)
+        precondition(store.snapshot.parcels.count == 1 && store.snapshot.parcels.first?.displayCode == "1-23-789")
+        var sibling = noCode
+        sibling.mailNo = "SF987654321"
+        Sync.merge([sibling])
+        let ambiguous = try await Sync.pddPackages(accountID: "buyer")
+        precondition(!ambiguous.contains { !$0.code.isEmpty })
         print("PASS: cross-platform merge, buyer priority, station references and waybill isolation")
     }
 }
