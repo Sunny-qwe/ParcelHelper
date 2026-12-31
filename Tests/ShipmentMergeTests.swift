@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 // Offline collaborators for the real sync, lookup and persistence methods
 // extracted by run-regression-tests.sh. Never use a live account or network.
@@ -9,9 +12,12 @@ import Foundation
 enum ParcelAccounts {
     static func syncGeneration(_ id: String) -> Int { 0 }
     static func canSync(_ platform: String, accountID: String) -> Bool {
-        platform == "pdd" ? ["buyer", "friend"].contains(accountID) : accountID == "shop"
+        if platform == "jdexpress" { return accountID == "jd-owner" }
+        if platform == "sf" { return accountID == "sf-owner" }
+        return platform == "pdd" ? ["buyer", "friend"].contains(accountID) : accountID == "shop"
     }
-    static func activeID(for platform: String) -> String { "unlinked" }
+    static func activeID(for platform: String) -> String { platform == "taobao" ? "shop" : "unlinked" }
+    static func hasSession(_ platform: String, accountID: String) async -> Bool { canSync(platform, accountID: accountID) }
     static func legacyID(_ platform: String) -> String { "legacy:" + platform }
 }
 enum ParcelNotifications {
@@ -52,9 +58,213 @@ enum ParcelRunLog {
     }
 }
 
+// Route the production lookup and carrier request builder through an offline responder.
+enum PlatformSession { static func isEnabled(_ platform: String) -> Bool { true } }
+enum PddAccountProtection { static let webAccessAllowed = false }
+enum PddSingleOrderReader {
+    static func lookup(account: String, order: String, mail: String) async throws -> NativeTrackLookup {
+        fatalError("Unexpected WebView lookup")
+    }
+}
+@MainActor enum NativeTracking {
+    static var history: [String] = []
+    static func remember(_ mail: String) { history.append(mail) }
+    static let isConfigured = false
+    static let isKuaidi100Configured = false
+    static func kdniaoLookup(_ mail: String, shipperCode: String, phone: String) async throws -> NativeTrackLookup {
+        fatalError("Unexpected third-party lookup")
+    }
+    static func kuaidi100Lookup(_ mail: String, shipperCode: String, phone: String, bypassCache: Bool) async throws -> NativeTrackLookup {
+        fatalError("Unexpected third-party lookup")
+    }
+}
+@MainActor enum WebCookieRequest {
+    static func applyRotation(_ updates: [HTTPCookie], sent: [HTTPCookie], url: URL, account: String,
+                              platform: String, generation: Int) async throws { precondition(updates.isEmpty) }
+    static func mtopCookies(for url: URL, accountID: String) async -> [HTTPCookie] {
+        let jd = url.host == "lop-proxy.jd.com"
+        precondition(accountID == (jd ? "jd-owner" : "sf-owner"))
+        return [HTTPCookie(properties: [.name: jd ? "pt_key" : "loginUser", .value: "fixture",
+                                        .domain: url.host!, .path: "/"])!]
+    }
+}
+@MainActor enum SFRouteAuthorization {
+    static var enabled = false
+    static func configured(_ account: String) -> Bool { enabled }
+    static func sign(_ req: inout URLRequest, account: String) throws {
+        precondition(account == "sf-owner" && enabled)
+        req.setValue("fixture", forHTTPHeaderField:"sign")
+    }
+}
+@MainActor enum SFRoutePage {
+    static var count = 0
+    static var delay = false
+    static var input: [String: Any] = [:]
+    static var output: [String: Any] = [:]
+    static func query(account: String, body: [String: Any]) async throws -> CarrierFeed.Object {
+        precondition(account == "sf-owner")
+        count += 1
+        if delay { try await Task.sleep(for: .milliseconds(80)) }
+        input = body
+        return output
+    }
+}
+@MainActor enum FixtureTransport {
+    static var requests: [URLRequest] = []
+    static var pages: [[String: Any]] = []
+    static var response: [String: Any] = [:]
+    static func data(for request: URLRequest) throws -> (Data, URLResponse) {
+        requests.append(request)
+        return (try JSONSerialization.data(withJSONObject: pages.isEmpty ? response : pages.removeFirst()),
+                HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+}
+
 @main struct ShipmentMergeTests {
     @MainActor static func main() async throws {
+        precondition(CarrierFeed.service("sf123456789", hint: "JD") == "sf")
+        precondition(CarrierFeed.service("JD123456789") == "jdexpress")
+        precondition(CarrierFeed.service("YT12345678") == nil)
+        precondition(CarrierFeed.service("SF../../test") == nil)
+        let jdItem: [String: Any] = ["baseOrderInfo": ["customOrderNo": "JD123456789", "cusBaseInfo": ["orderStatus": 9]],
+            "shipmentInfo": ["receiveCode": "12-345", "pickupCode": "SEND123"]]
+        let jdRows = try CarrierFeed.records(["packageReceiveData": ["orderInfos": [jdItem]]], platform: "jdexpress")
+        let received = CarrierFeed.row(jdRows[0], platform: "jdexpress", account: "owner")
+        precondition(received?.code == "12-345" && received?.arrived == true && received?.accountID == "owner")
+        let sfItem: [String: Any] = ["waybillno":"SF123456789","waybillStatus":3]
+        let sfRows = try CarrierFeed.records(["code":0,"result":["data":[sfItem]]], platform: "sf")
+        precondition(CarrierFeed.row(sfRows[0], platform: "sf", account: "sf1")?.latest == "派送中")
+        precondition(CarrierFeed.row(["waybillno":"SF123456789","waybillStatus":1], platform:"sf",account:"sf1") == nil)
+        do {
+            _ = try CarrierFeed.records(["code":121], platform:"sf")
+            preconditionFailure("expired SF account")
+        } catch NativeSyncError.noLogin { }
+        let jdTrace: [String:Any] = ["data":["waybillTraceDtos":[["waybillTraceList":[
+            ["descr":"派送中","operateTime":"2026-01-02"],["descr":"隐藏","hideStatus":1],
+            ["waybillCode":"JD999999999","descr":"串单"]]]]]]
+        let directJD = try CarrierFeed.traces(jdTrace, platform:"jdexpress",mail:"JD123456789")
+        precondition(directJD.map(\.text) == ["派送中"])
+        let sfTrace: [String:Any] = ["code":0,"result":["waybillRoutes":[
+            ["id":"SF999999999","routes":[["remark":"串单"]]],
+            ["id":"SF123456789","routes":[["remark":"<b>已揽收</b>","scanDateTime":"2026-01-02"]]]]]]
+        let directSF = try CarrierFeed.traces(sfTrace, platform:"sf",mail:"SF123456789")
+        precondition(directSF.map(\.text) == ["已揽收"])
+        func sfCookie(_ token: String, host: String = "www.sf-express.com") -> HTTPCookie {
+            HTTPCookie(properties:[.domain:host,.name:"remember-me",.path:"/",.value:token])!
+        }
+        let original = [sfCookie("old")]
+        precondition(CarrierFeed.acceptRotation(sfCookie("new"), sent:original, current:original, platform:"sf"))
+        precondition(!CarrierFeed.acceptRotation(sfCookie("new"), sent:original, current:[sfCookie("newer")], platform:"sf"))
+        precondition(!CarrierFeed.acceptRotation(sfCookie("new",host:"example.org"), sent:original, current:original, platform:"sf"))
+        print("PASS: JD Express and SF account lists, routing, hidden scans and waybill isolation")
         typealias Sync = NativeParcelSync
+        FixtureTransport.response = jdTrace
+        let jdHit = try await NativeTracking.lookup("JD123456789", phone: "1234", accountIDs: ["jd-owner"])
+        precondition(jdHit.provider == "京东快递" && jdHit.owner == "jd-owner")
+        let jdRequest = FixtureTransport.requests.last!
+        precondition(jdRequest.url?.host == "lop-proxy.jd.com" && jdRequest.httpMethod == "POST")
+        let args = try JSONSerialization.jsonObject(with: jdRequest.httpBody!) as! [[String: Any]]
+        precondition(args.first?["phoneLast4"] as? String == "1234")
+        SFRoutePage.output = sfTrace
+        let sfHit = try await NativeTracking.lookup("SF123456789", source: "sf", phone: "6789", accountIDs: ["sf-owner"], recordHistory: false)
+        precondition(sfHit.provider == "顺丰速运" && sfHit.owner == "sf-owner")
+        precondition(SFRoutePage.input["mobileLastFourDigits"] as? String == "6789")
+        precondition(SFRoutePage.input["waybillNos"] as? [String] == ["SF123456789"])
+        precondition(FixtureTransport.requests.count == 1)
+        FixtureTransport.response = ["code":0,"result":["data":[["waybillno":"SF123456789","waybillStatus":2],["waybillno":"SF111111111","waybillStatus":3]]]]
+        var sfWarnings: [String] = []
+        let batch = try await CarrierTransport.receive("sf", account:"sf-owner", pages:1, warnings:&sfWarnings)
+        precondition(batch.first?.tracks.first?.text == "已揽收" && batch.last?.tracks.isEmpty == true)
+        precondition(SFRoutePage.input["mobileLastFourDigits"] == nil)
+        precondition(!sfWarnings.isEmpty)
+        let callsBefore = SFRoutePage.count
+        _ = try await CarrierTransport.sfRoutes(account:"sf-owner", numbers:["SF123456789"])
+        precondition(SFRoutePage.count == callsBefore)
+        CarrierTransport.invalidate("sf-owner")
+        SFRoutePage.output = ["code":0,"result":["unauthorizedWaybillNos":["SF123456789"]]]
+        do {
+            _ = try await CarrierTransport.sfRoutes(account:"sf-owner", numbers:["SF123456789"])
+            preconditionFailure("expected phone challenge")
+        } catch NativeSyncError.verify(let reason) { precondition(reason.contains("后四位")) }
+        precondition(NativeTracking.history == ["JD123456789"])
+        FixtureTransport.response = ["code": 0, "result": [:]]
+        Sync.primary = ["data":["result":["mailNo":"SF123456789","detailList":[["desc":"已发往上海","time":"2026-01-05"]]]]]
+        let beforeBackground = SFRoutePage.count
+        for background in [false,true] {
+            let fallback = try await NativeTracking.lookup("SF123456789", source:"sf", accountIDs:["sf-owner"], backgroundOnly:background)
+            precondition(fallback.provider == "菜鸟" && fallback.nodes.count == 1)
+        }
+        precondition(SFRoutePage.count == beforeBackground + 1)
+        precondition(FixtureTransport.requests.last?.url?.path.hasSuffix("/waybill/SF123456789/detail") == true)
+        SFRouteAuthorization.enabled = true
+        FixtureTransport.response = sfTrace
+        let signedHit = try await NativeTracking.lookup("SF123456789", accountIDs:["sf-owner"], backgroundOnly:true)
+        let signedRequest = FixtureTransport.requests.last!
+        precondition(signedHit.provider == "顺丰速运" && signedRequest.httpMethod == "POST")
+        precondition(signedRequest.url?.path.hasSuffix("/waybillRoute/search") == true)
+        precondition(signedRequest.value(forHTTPHeaderField:"sign") == "fixture")
+        precondition(SFRoutePage.count == beforeBackground + 1)
+        SFRouteAuthorization.enabled = false
+        CarrierTransport.invalidate("sf-owner")
+        Sync.calls = []
+        Sync.primary = [:]
+        FixtureTransport.response = ["code": 0, "result": ["waybillno":"SF123456789","waybillStatus":3]]
+        let summary = try await NativeTracking.lookup("SF123456789", source:"sf", accountIDs:["sf-owner"], backgroundOnly:true)
+        precondition(summary.latest == "派送中" && summary.nodes.isEmpty && summary.provider == "顺丰速运")
+        Sync.calls = []
+        let page1: [String:Any] = ["code":0,"result":["totalPage":2,"data":[["waybillno":"SF111111111","waybillStatus":4]]]]
+        let page2: [String:Any] = ["code":0,"result":["totalPage":2,"data":[["waybillno":"SF123456789","waybillStatus":3]]]]
+        FixtureTransport.pages = [page1, page2]
+        var known = Parcel()
+        known.mailNo = "SF123456789"
+        known.source = "sf"
+        known.linkedAccounts = ["sf-owner"]
+        known.trackLatest = "派送中"
+        ParcelStore.shared.snapshot.parcels = [known]
+        SFRoutePage.output = sfTrace
+        var pageWarnings: [String] = []
+        let activeRows = try await CarrierTransport.receive("sf", account:"sf-owner", pages:3, warnings:&pageWarnings, coverActive:true)
+        precondition(activeRows.count == 2 && activeRows.last?.mailNo == known.mailNo)
+        precondition(pageWarnings.isEmpty && FixtureTransport.pages.isEmpty)
+        FixtureTransport.pages = [page1,page2]
+        let light = try await CarrierTransport.receive("sf", account:"sf-owner", pages:1, warnings:&pageWarnings, listOnly:true)
+        precondition(light.count == 1 && FixtureTransport.pages.count == 1)
+        FixtureTransport.pages = []
+        ParcelStore.shared.snapshot = Snapshot()
+        CarrierTransport.invalidate("sf-owner")
+        SFRoutePage.output = ["code":0, "result":["waybillRoutes":[["id":"SF123456789","routes":[["remark":"快件已到驿站，待取件","scanDateTime":"2026-01-05"]]]]]]
+        Sync.primary = ["data":["result":["mailNo":"SF123456789","status":"待取件","packageStation":["showPickupCode":"12-345"],"detailList":[["desc":"已到驿站，待取件","time":"2026-01-05"]]]]]
+        let enriched = try await NativeTracking.lookup("SF123456789", accountIDs:["sf-owner","shop"], recordHistory:false)
+        precondition(enriched.pickupCode == "12-345" && enriched.nodes.count == 2)
+        Sync.primary = [:]
+        Sync.calls = []
+        CarrierTransport.invalidate("sf-owner")
+        SFRoutePage.delay = true
+        SFRoutePage.output = sfTrace
+        let callCount = SFRoutePage.count
+        let oldHistory = NativeTracking.history
+        async let auto = NativeTracking.lookup("SF123456789", accountIDs:["sf-owner"], recordHistory:false)
+        async let same = NativeTracking.lookup("SF123456789", accountIDs:["sf-owner"], recordHistory:false)
+        let concurrent = try await (auto, same)
+        precondition(concurrent.0.nodes == concurrent.1.nodes && SFRoutePage.count == callCount + 1)
+        precondition(NativeTracking.history == oldHistory)
+        SFRoutePage.delay = false
+        do {
+            _ = try await NativeTracking.lookup("SF123456789", accountIDs:["sf-owner"], newerThan:Date.distantFuture, recordHistory:false)
+            preconditionFailure("older route marked fresh")
+        } catch NativeSyncError.unavailable { }
+        CarrierTransport.invalidate("sf-owner")
+        SFRoutePage.output = ["code":0,"result":["restrictedWaybillNos":["SF123456789"]]]
+        let throttle = ProviderCooldown("sf","sf-owner")
+        defer { UserDefaults.standard.removeObject(forKey:throttle.key) }
+        do {
+            _ = try await CarrierTransport.sfRoutes(account:"sf-owner", numbers:["SF123456789"])
+            preconditionFailure("restricted route accepted")
+        } catch NativeSyncError.unavailable { precondition(throttle.active) }
+        UserDefaults.standard.removeObject(forKey:throttle.key)
+        print("PASS: SF batch reuse, challenge, signed transport selection, active pagination and lightweight background")
+        print("PASS: manual, automatic and background carrier requests and Cainiao fallback without API keys")
+
         precondition(SyncJSON.cainiaoPickup(station: ["authCode": "need_sms", "show_pickup_code": "12-34"], feature: [:]) == "12-34")
         precondition(SyncJSON.cainiaoPickup(station: ["authCode": "0"], feature: ["stationOrderPickUpCode": "false", "station_order_pick_up_code": "56-78"]) == "56-78")
         precondition(SyncJSON.cainiaoPickup(station: ["auth_code": "-1"], feature: [:]).isEmpty)
@@ -171,6 +381,12 @@ enum ParcelRunLog {
             precondition(Sync.calls == (owner.source == "taobao" ? ["shop", "friend:station1"] : ["buyer:order2", "friend:station1"]))
         }
         Sync.primary = ["data": ["result": ["mailNo": mail, "detailList": [["desc": "快件已发往上海", "time": "2025-01-01 12:00:00"]]]]]
+        Sync.calls = []
+        _ = await Sync.lookupShipment(mail, source: "manual")
+        precondition(Sync.calls == ["shop"])
+        Sync.calls = []
+        _ = await Sync.lookupShipment(mail)
+        precondition(Sync.calls == ["shop"])
         let joined = await Sync.lookupShipment(mail, source: "pdd", accountIDs: ["buyer","shop"],
             pddLookups: ["buyer": PddStationReference(orderSN: "order2", sourceType: "", hasPickupCode: false)])
         precondition(joined?.nodes.count == 2 && joined?.nodes.first?.text == "已签收")
@@ -231,6 +447,9 @@ enum ParcelRunLog {
         Sync.merge([cn])
         precondition(store.snapshot.parcels.isEmpty)
         cn.company = "测试快递"
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels.isEmpty)
+        cn.providerEvent = Date()
         Sync.merge([cn])
         precondition(store.snapshot.parcels.first?.isTransit == true)
         precondition(!SyncJSON.emptyCainiaoDetail([:]))

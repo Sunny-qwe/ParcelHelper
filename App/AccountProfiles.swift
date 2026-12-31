@@ -14,7 +14,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
 
 @MainActor enum ParcelAccounts {
     private static let storageKey = "native.account.profiles.v1"
-    private static let platforms = ["taobao", "jd", "pdd", "fengchao", "mistore", "vmall", "douyin"]
+    private static let platforms = ["taobao", "jd", "sf", "pdd", "fengchao", "mistore", "vmall", "douyin"]
     private static var generations: [String: Int] = [:]
     private static var unlinking = Set<String>()
     static func syncGeneration(_ accountID: String) -> Int { generations[accountID, default: 0] }
@@ -23,11 +23,12 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
     }
     static func invalidateSync(_ accountID: String) {
         generations[accountID, default: 0] += 1
+        CarrierTransport.invalidate(accountID)
         NativeWebAutoSync.shared.cancelAccount(accountID)
     }
 
     static func resetQueryState(_ platform: String, account: String) {
-        let sources = platform == "taobao" ? ["taobao", "cainiao"] : (platform == "pdd" ? ["pdd", "pddStation"] : [platform])
+        let sources = platform == "jd" ? ["jd", "jdexpress"] : platform == "taobao" ? ["taobao", "cainiao"] : (platform == "pdd" ? ["pdd", "pddStation"] : [platform])
         for source in sources {
             AccountQueryState.waiting.save(source, account)
             // Clear stale authentication backoff, preserving the provider's hard cooldown.
@@ -48,7 +49,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
     }
 
     static func canonical(_ platform: String) -> String {
-        platform == "cainiao" ? "taobao" : platform
+        platform == "cainiao" ? "taobao" : (platform == "jdexpress" ? "jd" : platform)
     }
     static func legacyID(_ platform: String) -> String {
         "legacy:" + canonical(platform)
@@ -64,7 +65,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
     static func accounts(for platform: String) -> [ParcelAccountProfile] {
         let kind = canonical(platform)
         guard platforms.contains(kind) else { return [] }
-        if ShopOrderReader.supports(kind) { return saved.filter { $0.platform == kind } }
+        if kind == "sf" || ShopOrderReader.supports(kind) { return saved.filter { $0.platform == kind } }
         let legacyName = UserDefaults.standard.string(
             forKey: "native.account.legacy.name." + kind) ?? "原有账号"
         let legacy = ParcelAccountProfile(id: legacyID(kind), platform: kind,
@@ -161,11 +162,13 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
     static func hasSession(_ platform: String, accountID: String) async -> Bool {
         let kind = canonical(platform)
         if kind == "fengchao" { return NativeFengchao.hasSession(for: accountID) }
+        if kind == "douyin" && !DouyinSessionVault.load(accountID).isEmpty { return true }
         if kind == "pdd" && !PddSessionVault.token(for: accountID).isEmpty { return true }
         let domain: String
         let names: Set<String>
         switch kind {
         case "taobao": domain = "taobao.com"; names = ["unb", "tracknick"]
+        case "sf": domain = "sf-express.com"; names = canSync("sf", accountID: accountID) ? ["loginUser","remember-me"] : ["loginUser"]
         case "jd": domain = "jd.com"; names = ["pt_key"]
         case "vmall": domain = "vmall.com"; names = ["euid"]
         case "mistore": domain = "mi.com"; names = ["serviceToken"]
@@ -195,7 +198,9 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
         guard unlinking.insert(account.id).inserted else { return }
         defer { unlinking.remove(account.id) }
         invalidateSync(account.id)
+        if account.platform == "sf" { SFRouteAuthorization.clear(account.id) }
         if account.platform == "douyin" {
+            DouyinSessionVault.clear(account.id)
             UserDefaults.standard.removeObject(forKey: DouyinMallSession.preference(account.id))
         }
         // Capture selection BEFORE removing a UUID profile: after removal,
@@ -664,13 +669,53 @@ private struct DouyinMallPermission: View {
         Toggle("授权此账号查询抖音商城", isOn: Binding(
             get: { allowed },
             set: { value in
+                if !value { DouyinSessionVault.clear(accountID) }
                 allowed = value
                 AccountQueryState.waiting.save("douyin", accountID)
                 ParcelAccounts.invalidateSync(accountID)
             }
         ))
-        Text("开启后，原生请求将使用此抖音账号的登录凭据访问 ec.ecombdapi.com 和 ec.snssdk.com 的订单及物流接口。可随时关闭。开启后请点同步。")
+        Text("开启后，原生请求将使用此抖音账号的登录凭据访问 ec.ecombdapi.com 和 ec.snssdk.com 的订单及物流接口。查询成功后，必要会话仅保存在本机钥匙串，最长 7 天，到期或关闭授权后清除。开启后请点同步。")
             .font(.caption).foregroundStyle(.secondary)
+    }
+}
+
+private struct SFRouteSettings: View {
+    let account: String
+    @State private var appID = ""
+    @State private var secret = ""
+    @State private var configured = false
+    @State private var failed = false
+
+    var body: some View {
+        DisclosureGroup(configured ? "顺丰原生轨迹 · 已配置" : "顺丰原生轨迹（可选）") {
+            Text("仅适用于获授权调用顺丰官网轨迹接口的账号。普通用户留空即可使用官网查询。凭据仅保存在本机钥匙串。")
+                .font(.caption).foregroundStyle(.secondary)
+            TextField("App ID", text: $appID).textInputAutocapitalization(.never).autocorrectionDisabled()
+            SecureField("App Secret", text: $secret)
+            if failed { Text("未能保存，请检查钥匙串权限").foregroundStyle(.red) }
+            HStack {
+                Button("保存") {
+                    ParcelAccounts.invalidateSync(account)
+                    NativeTracking.save("sf.id." + account, value: appID)
+                    NativeTracking.save("sf.secret." + account, value: secret)
+                    failed = NativeTracking.get("sf.id." + account) != appID || NativeTracking.get("sf.secret." + account) != secret
+                    if failed { SFRouteAuthorization.clear(account) }
+                    configured = !failed
+                    secret = ""
+                    appID = ""
+                }.disabled(appID.range(of: "^[A-Za-z0-9_-]{1,128}$", options: .regularExpression) == nil || secret.isEmpty)
+                if configured {
+                    Button("清除", role: .destructive) {
+                        ParcelAccounts.invalidateSync(account)
+                        SFRouteAuthorization.clear(account)
+                        configured = false
+                        secret = ""
+                        appID = ""
+                    }
+                }
+            }.buttonStyle(.bordered)
+        }.onAppear { configured = SFRouteAuthorization.configured(account) }
     }
 }
 
@@ -699,7 +744,7 @@ struct MultiAccountPage: View {
     private var kind: String { ParcelAccounts.canonical(platformID) }
     private var brandID: String { platformID == "cainiao" ? "cainiao" : kind }
     private var title: String {
-        ["taobao": "淘宝", "cainiao": "菜鸟", "jd": "京东",
+        ["sf": "顺丰速运", "taobao": "淘宝", "cainiao": "菜鸟", "jd": "京东",
          "pdd": "拼多多", "fengchao": "丰巢", "vmall": "华为商城", "mistore": "小米商城", "douyin": "抖音商城"][brandID] ?? kind
     }
     private var records: [ParcelAccountProfile] { ParcelAccounts.accounts(for: kind) }
@@ -714,6 +759,10 @@ struct MultiAccountPage: View {
                 }
                 if kind == "douyin" {
                     NavigationLink("手动导入抖音物流") { DouyinImportView() }
+                }
+                if kind == "jd" || kind == "sf" {
+                    Text(kind == "jd" ? "京东账号同时用于购物订单和京东快递收件查询，两项分别显示结果。" : "请在顺丰官网完成登录。授权后查询收件列表和运单详情。")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 Text("授权账号")
                     .font(.system(size: 13))
@@ -1012,7 +1061,7 @@ struct MultiAccountPage: View {
     private func accountCard(_ account: ParcelAccountProfile) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Image("brand_" + (brandID == "mistore" ? "mi" : brandID))
+                Image(brandID == "sf" ? "carrier_sf" : "brand_" + (brandID == "mistore" ? "mi" : brandID))
                     .resizable().scaledToFill()
                     .frame(width: 45, height: 45)
                     .clipShape(RoundedRectangle(cornerRadius: 13))
@@ -1020,6 +1069,7 @@ struct MultiAccountPage: View {
                     Text(account.nickname).font(.headline)
                     if validAccounts.contains(account.id) {
                         QueryStateLabel(brandID, account.id, label: kind == "pdd" ? "购物订单 · " : "")
+                        if kind == "jd" { QueryStateLabel("jdexpress", account.id, label: "京东快递 · ") }
                         if kind == "pdd" { QueryStateLabel("pddStation", account.id, label: "驿站 · ") }
                     } else {
                         Text("网页登录状态待验证").font(.caption).foregroundStyle(.secondary)
@@ -1046,16 +1096,19 @@ struct MultiAccountPage: View {
                     Text("默认").font(.caption).foregroundStyle(.blue)
                 }
             }
+            if kind == "sf" { SFRouteSettings(account: account.id) }
             if kind == "douyin" && validAccounts.contains(account.id) {
                 DouyinMallPermission(accountID: account.id)
             }
             Divider()
             HStack(spacing: 10) {
                 Button {
-                    if kind == "taobao" || ShopOrderReader.supports(kind) {
+                    if kind == "taobao" || kind == "sf" || kind == "jd" || ShopOrderReader.supports(kind) {
                         ParcelAccounts.invalidateSync(account.id)
+                        if kind == "sf" { SFRouteAuthorization.clear(account.id) }
                     }
                     if kind == "douyin" {
+                        DouyinSessionVault.clear(account.id)
                         UserDefaults.standard.removeObject(forKey: DouyinMallSession.preference(account.id))
                     }
                     loginAccount = account
@@ -1191,6 +1244,10 @@ struct MultiAccountPage: View {
             let reason = NativeWebAutoSync.shared.lastQueueDecision(kind, accountID: account.id)
             messages.append(queued ? "已安排" + title + "订单同步，结果将在账号下方显示" : reason)
         } else if kind == "jd" {
+            do {
+                let result = try await NativeParcelSync.run("jdexpress", force: true, accountID: account.id)
+                messages.append(result.description)
+            } catch { messages.append("京东快递 · " + error.localizedDescription) }
             let queued = await NativeWebAutoSync.shared.request(
                 "jd", force: true, accountID: account.id)
             let reason = await NativeWebAutoSync.shared.lastQueueDecision("jd", accountID: account.id)

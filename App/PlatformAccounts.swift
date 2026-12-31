@@ -107,6 +107,7 @@ enum PlatformCatalog {
     static let rows: [PlatformWebsite] = [
         .init(id: "taobao", title: "淘宝", login: URL(string: "https://login.taobao.com/member/login.jhtml"), validCookie: "unb", domain: "taobao.com", note: "网页登录", home: URL(string: "https://www.taobao.com/") ),
         .init(id: "cainiao", title: "菜鸟", login: URL(string: "https://login.taobao.com/member/login.jhtml"), validCookie: "unb", domain: "taobao.com", note: "网页登录", home: URL(string: "https://www.cainiao.com/") ),
+        .init(id: "sf", title: "顺丰速运", login: URL(string: "https://www.sf-express.com/mobile/cn/sc/login"), validCookie: "loginUser", domain: "sf-express.com", note: "收件列表与物流", home: URL(string: "https://www.sf-express.com/chn/sc/waybill/list")),
         .init(id: "jd", title: "京东", login: URL(string: "https://plogin.m.jd.com/login/login?appid=100&returnurl=https%3A%2F%2Ftrade.m.jd.com%2Forder%2Forderlist_jdm.shtml"), validCookie: "pt_key", domain: "jd.com", note: "网页登录", home: URL(string: "https://m.jd.com/") ),
         .init(id: "pdd", title: "拼多多", login: URL(string: "https://mobile.yangkeduo.com/login.html"), validCookie: "PDDAccessToken", domain: "yangkeduo.com", note: "支持扫码登录", home: URL(string: "https://mobile.yangkeduo.com/") ),
         .init(id: "fengchao", title: "丰巢", login: nil, validCookie: nil, domain: nil, note: "平台入口", home: URL(string: "https://www.fcbox.com/") ),
@@ -116,11 +117,10 @@ enum PlatformCatalog {
         .init(id: "douyin", title: "抖音商城", login: URL(string: "https://www.douyin.com/login_page?service=https%3A%2F%2Fwww.douyin.com%2F"), validCookie: "sessionid", domain: "douyin.com", note: "购物订单", home: URL(string: "https://www.douyin.com/") ),
         .init(id: "kdniao", title: "快递鸟", login: nil, validCookie: nil, domain: nil, note: "查询服务", home: URL(string: "https://www.kdniao.com/") ),
         .init(id: "kuaidi100", title: "快递100", login: nil, validCookie: nil, domain: nil, note: "备用查询", home: URL(string: "https://www.kuaidi100.com/") ),
-        .init(id: "publictracking", title: "免费物流查询", login: nil, validCookie: nil, domain: nil, note: "自选兜底", home: URL(string: "https://api.aa1.cn/doc/szx-express-tracking.html") )
     ]
 }
 
-@MainActor private enum PlatformSession {
+@MainActor enum PlatformSession {
     private static func enabled(_ id: String) -> Bool {
         guard id == "taobao" || id == "cainiao" else { return true }
         let key = "native.platform.enabled." + id
@@ -211,14 +211,8 @@ struct PlatformBrandMark: View {
         Group {
             if id == "kuaidi100" {
                 Kuaidi100BrandMark(size: 42)
-            } else if id == "publictracking" {
-                Image(systemName: "network")
-                    .font(.system(size: 22, weight: .medium))
-                    .foregroundStyle(.blue)
-                    .frame(width: 42, height: 42)
-                    .background(Color.blue.opacity(0.10), in: Circle())
             } else {
-                Image("brand_" + (id == "mistore" ? "mi" : id))
+                Image(id == "sf" ? "carrier_sf" : "brand_" + (id == "mistore" ? "mi" : id))
                     .resizable()
                     .interpolation(.high)
                     .scaledToFill()
@@ -245,13 +239,10 @@ struct PlatformAccountsPage: View {
     @State private var lastGlobalSync = UserDefaults.standard.double(forKey: "native.account.lastSync")
     @State private var refreshVersion = 0
     @State private var loginSyncBusy = false
-    @AppStorage("native.track.publicFallback.enabled") private var publicFallbackEnabled = false
-    @AppStorage(NativeTracking.publicTLSIssueKey) private var publicTLSIssue = ""
-
     private let blue = Color(red: 0.19, green: 0.49, blue: 0.96)
     private var majorPlatforms: [PlatformWebsite] {
         PlatformCatalog.rows.filter {
-            !["kdniao", "kuaidi100", "publictracking"].contains($0.id)
+            !["kdniao", "kuaidi100"].contains($0.id)
         }
     }
     private var trackingProviders: [PlatformWebsite] {
@@ -291,26 +282,11 @@ struct PlatformAccountsPage: View {
                         row(provider)
                         Divider().padding(.leading, 76).padding(.trailing, 16)
                     }
-                    HStack(spacing: 14) {
-                        PlatformBrandMark(id: "publictracking")
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("免费物流查询")
-                                .font(.system(size: 16, weight: .semibold))
-                            Text(publicFallbackEnabled && !publicTLSIssue.isEmpty ? publicTLSIssue : "其他来源查不到时尝试")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 10)
-                        Toggle("开启免费查询", isOn: $publicFallbackEnabled)
-                            .labelsHidden()
-                            .tint(blue)
-                    }
-                    .padding(.horizontal, 19)
-                    .frame(minHeight: 72)
                 }
                 .background(Color(uiColor: .secondarySystemGroupedBackground),
                             in: RoundedRectangle(cornerRadius: 27))
                 .padding(.horizontal, 18)
-                Text("开启免费查询后，会将运单号发送给第三方服务。")
+                Text("京东快递和顺丰优先使用对应账号，缺少轨迹时可使用已授权的菜鸟账号补查。配置备用服务后，查询时可能向对应服务发送运单号。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 18)
@@ -484,7 +460,7 @@ struct PlatformAccountsPage: View {
 
     @ViewBuilder private func destination(for platform: PlatformWebsite) -> some View {
         switch platform.id {
-        case "fengchao", "pdd", "taobao", "jd", "cainiao":
+        case "sf", "fengchao", "pdd", "taobao", "jd", "cainiao":
             MultiAccountPage(platformID: platform.id)
         case "mi": XiaomiAccountPage()
         case "douyin", "vmall", "mistore": MultiAccountPage(platformID: platform.id)
@@ -521,7 +497,7 @@ struct PlatformAccountsPage: View {
             return NativeTracking.isKuaidi100Configured ? "API 已配置" : "未配置"
         }
         guard authorized else { return "未授权" }
-        if ["taobao", "cainiao", "jd", "pdd", "fengchao", "douyin", "vmall", "mistore"].contains(platform.id) {
+        if ["sf", "taobao", "cainiao", "jd", "pdd", "fengchao", "douyin", "vmall", "mistore"].contains(platform.id) {
             return "已授权 \(accountCounts[platform.id] ?? 1) 个账号"
         }
         let date = UserDefaults.standard.double(forKey: "native.sync.success." + platform.id)
@@ -536,7 +512,7 @@ struct PlatformAccountsPage: View {
         var values: Set<String> = []
         var counts: [String: Int] = [:]
         for platform in PlatformCatalog.rows {
-            if ["taobao", "cainiao", "jd", "pdd", "fengchao", "douyin", "vmall", "mistore"].contains(platform.id) {
+            if ["sf", "taobao", "cainiao", "jd", "pdd", "fengchao", "douyin", "vmall", "mistore"].contains(platform.id) {
                 let found = await ParcelAccounts.authorizedAccounts(for: platform.id)
                 counts[platform.id] = found.count
                 if !found.isEmpty { values.insert(platform.id) }

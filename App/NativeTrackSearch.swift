@@ -14,6 +14,8 @@ struct NativeTrackSearchPage: View {
     @State private var history: [String] = NativeTracking.history()
     @State private var errorNotice: String?
     @State private var manualAdd = false
+    @State private var lookupOwner: String?
+    @State private var ownerGeneration = 0
     private let blue = Color(red:47/255,green:123/255,blue:246/255)
 
     var body: some View {
@@ -52,6 +54,8 @@ struct NativeTrackSearchPage: View {
                 .padding(14)
                 .background(Color(uiColor:.secondarySystemGroupedBackground),
                             in:RoundedRectangle(cornerRadius:19))
+                Text("京东和顺丰单号优先查询对应快递，其他单号优先查菜鸟，查不到时尝试已配置的快递鸟和快递100。")
+                    .font(.caption).foregroundStyle(.secondary)
                 Button(action:search) {
                     HStack {
                         Spacer()
@@ -194,7 +198,12 @@ struct NativeTrackSearchPage: View {
         Task {
             defer { loading=false }
             do {
-                result=try await NativeTracking.lookup(mail,shipperCode:shipperCode,phone:phoneTail)
+                let account = ParcelAccounts.activeID(for: "taobao")
+                let generation = ParcelAccounts.syncGeneration(account)
+                let found = try await NativeTracking.lookup(mail, shipperCode: shipperCode, phone: phoneTail, accountIDs: [account])
+                lookupOwner = found.owner ?? (found.provider == "菜鸟" ? account : nil)
+                ownerGeneration = found.owner.map { ParcelAccounts.syncGeneration($0) } ?? generation
+                result = found
                 history=NativeTracking.history()
             } catch {
                 errorNotice=error.localizedDescription
@@ -209,25 +218,41 @@ struct NativeTrackSearchPage: View {
         var item=store.snapshot.parcels.first {
             ($0.mailNo ?? "").caseInsensitiveCompare(r.mailNo) == .orderedSame
         } ?? Parcel()
+        if let owner = lookupOwner {
+            let kind = r.provider == "京东快递" ? "jd" : (r.provider == "顺丰速运" ? "sf" : "taobao")
+            guard ParcelAccounts.canSync(kind, accountID: owner),
+                  ParcelAccounts.syncGeneration(owner) == ownerGeneration else {
+                errorNotice = "查询账号已变化，请重新查询"
+                return
+            }
+            var linked = item.linkedAccounts ?? []
+            if !linked.contains(owner) { linked.append(owner) }
+            item.linkedAccounts = linked
+            item.retainedLocally = true
+        }
         item.mailNo=r.mailNo
         if !r.company.isEmpty { item.trackCompany=r.company }
         if !r.shipperCode.isEmpty { item.shipperCode=r.shipperCode }
         TrackMerge.apply(to: &item, nodes: r.nodes, summary: r.latest, summaryStatus: r.summaryStatus)
+        if item.isPending, item.displayCode.isEmpty, !r.pickupCode.isEmpty, r.pickupCode != r.mailNo {
+            item.code = r.pickupCode
+            item.codes = Array(([r.pickupCode] + item.codes).prefix(3))
+        }
         if !r.receiverCity.isEmpty { item.receiverCity=r.receiverCity }
         if !r.receiverAddress.isEmpty { item.receiverAddress=r.receiverAddress }
         item.trackUpdatedAt=Date().timeIntervalSince1970*1000
         if item.source == nil {
-            // Preserve the successful backend's provenance. A free/public
-            // lookup must never be presented as a KDniao-authenticated item.
             let source: (id: String, name: String)
             switch r.provider {
             case "快递鸟": source = ("kdniao", "快递鸟")
             case "快递100": source = ("kuaidi100", "快递100")
+            case "顺丰速运": source = ("sf", "顺丰速运")
+            case "京东快递": source = ("jdexpress", "京东快递")
             case "菜鸟": source = ("cainiao", "菜鸟")
             case "拼多多": source = ("pdd", "拼多多")
             default:
                 source = r.provider.hasPrefix("快递100") ?
-                    ("kuaidi100", "快递100") : ("public", "公开物流查询")
+                    ("kuaidi100", "快递100") : ("manual", "手动添加")
             }
             item.source = source.id
             item.srcApp = SourceApp(id: source.id, name: source.name)

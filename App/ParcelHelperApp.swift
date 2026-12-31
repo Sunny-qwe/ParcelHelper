@@ -254,6 +254,12 @@ private final class ParcelBGTaskCompletion {
     private static var listAccounts: [(platform: String, account: String)] {
         var result: [(String, String)] = []
         let defaults = UserDefaults.standard
+        for platform in ["jdexpress", "sf"] {
+            for profile in ParcelAccounts.accounts(for: platform) where !profile.isLegacy ||
+                defaults.bool(forKey: "native.sync.baseline." + platform + "." + profile.id) {
+                result.append((platform, profile.id))
+            }
+        }
         if PddAccountProtection.webAccessAllowed {
             for profile in ParcelAccounts.accounts(for: "pdd") where !PddSessionVault.token(for: profile.id).isEmpty {
                 result.append(("pdd", profile.id))
@@ -318,7 +324,7 @@ private final class ParcelBGTaskCompletion {
         let discovery = !listAccounts.isEmpty || NativeMiExpress.hasSession || ParcelAccounts.accounts(for: "fengchao").contains {
             NativeFengchao.hasSession(for: $0.id)
         }
-        let tracking = NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured || NativeTracking.publicFallbackEnabled
+        let tracking = !listAccounts.isEmpty || NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured
         guard discovery || (tracking && activity != .idle) else {
             scheduling = false
             cancelScheduled()
@@ -375,7 +381,18 @@ private final class ParcelBGTaskCompletion {
         var watchdog: Task<Void, Never>?
         let work = Task { @MainActor in
             defer { running = false; watchdog?.cancel() }
-            let succeeded = await refreshEligibleAccounts()
+            // Cancel only the network phase. Keep the outer task alive to flush
+            // earlier successful jobs before the system watchdog fires.
+            let succeeded = await withTaskGroup(of: Bool.self) { group in
+                group.addTask { await refreshEligibleAccounts() }
+                group.addTask {
+                    try? await Task.sleep(for: .seconds(16))
+                    return false
+                }
+                let first = await group.next() ?? false
+                group.cancelAll()
+                return first
+            }
             var persisted = false
             if !Task.isCancelled {
                 ParcelStore.shared.persist()
@@ -414,9 +431,11 @@ private final class ParcelBGTaskCompletion {
     }
 
     private static func refreshOneExistingWaybill() async -> Bool? {
-        guard NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured ||
-              NativeTracking.publicFallbackEnabled else { return nil }
+        let platforms = Set(listAccounts.map { $0.platform })
+        let universal = platforms.contains("cainiao") || NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured
         let candidates = ParcelStore.shared.snapshot.parcels.filter {
+            (universal || platforms.contains(CarrierFeed.service($0.mailNo ?? "", hint: $0.shipperCode ?? "") ?? "") ||
+                ($0.source == "pdd" && platforms.contains("pdd"))) &&
             $0.type == "delivery" && ($0.isTransit || $0.isPending) &&
             ForegroundPolicy.due(UserDefaults.standard.double(forKey: "native.subscription.at." + $0.uuid), after: 1800) &&
             ($0.mailNo ?? "").range(of: #"^[A-Za-z0-9-]{8,40}$"#, options: .regularExpression) != nil
@@ -433,11 +452,13 @@ private final class ParcelBGTaskCompletion {
         guard let mail = candidate.mailNo else { return nil }
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "native.subscription.at." + candidate.uuid)
         do {
-            let found = try await NativeTracking.lookup(
+            let found = try await NativeParcelSync.$backgroundDiscovery.withValue(true) {
+                try await NativeTracking.lookup(
                 mail, source: candidate.source, shipperCode: candidate.shipperCode ?? "",
                 phone: NativeTracking.phone(for: mail),
-                accountIDs: candidate.linkedAccounts ?? [], backgroundOnly: true,
+                accountIDs: candidate.trackingAccountIDs, pddLookups: candidate.pddLookups, backgroundOnly: true,
                 newerThan: TrackMerge.latest(candidate.trackNodes).flatMap { TrackMerge.date($0.time) })
+            }
             guard !Task.isCancelled else { return false }
             guard var current = ParcelStore.shared.snapshot.parcels.first(where: {
                 $0.uuid == candidate.uuid && $0.mailNo == mail &&
@@ -445,6 +466,10 @@ private final class ParcelBGTaskCompletion {
             }) else { return nil }
             let previous = current
             TrackMerge.apply(to: &current, nodes: found.nodes, summary: found.latest, summaryStatus: found.summaryStatus)
+            if current.isPending && current.displayCode.isEmpty && !found.pickupCode.isEmpty {
+                current.code = found.pickupCode
+                current.codes = Array(([found.pickupCode] + current.codes).prefix(3))
+            }
             if !found.company.isEmpty { current.trackCompany = found.company }
             if !found.shipperCode.isEmpty { current.shipperCode = found.shipperCode }
             if !found.isCached { current.trackUpdatedAt = Date().timeIntervalSince1970 * 1000 }
@@ -480,7 +505,7 @@ private final class ParcelBGTaskCompletion {
             let last = UserDefaults.standard.double(forKey: "native.sync.success.fengchao." + account.id)
             if now - last >= 1800 { jobs.append(("fengchao", account.id)) }
         }
-        if (NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured || NativeTracking.publicFallbackEnabled),
+        if (!listAccounts.isEmpty || NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured),
            ParcelStore.shared.snapshot.parcels.contains(where: {
                $0.type == "delivery" && ($0.isPending || $0.isTransit)
            }) {
@@ -505,10 +530,9 @@ private final class ParcelBGTaskCompletion {
             "native.bg.lastAttempt." + job.platform + "|" + (job.account ?? "")
         }
         let rotated = jobs.sorted { defaults.double(forKey: attemptKey($0)) < defaults.double(forKey: attemptKey($1)) }
-        var attempted = 0, succeeded = 0, failed = 0
+        var succeeded = 0, failed = 0, partial = 0
         for job in rotated.prefix(2) {
             guard enabled, !Task.isCancelled, Date() < deadline else { break }
-            attempted += 1
             defaults.set(Date().timeIntervalSince1970, forKey: attemptKey(job))
             if job.platform == "waybill" {
                 if let result = await refreshOneExistingWaybill() {
@@ -516,19 +540,21 @@ private final class ParcelBGTaskCompletion {
                 }
             } else {
                 do {
-                    if let account = job.account, job.platform == "pdd" || job.platform == "cainiao" {
-                        try await NativeParcelSync.discover(job.platform, account: account)
+                    let complete: Bool
+                    if let account = job.account, ["pdd","cainiao","sf","jdexpress"].contains(job.platform) {
+                        complete = try await NativeParcelSync.discover(job.platform, account: account)
                     } else {
-                        _ = try await NativeParcelSync.run(job.platform, accountID: job.account)
+                        let result = try await NativeParcelSync.run(job.platform, accountID: job.account)
+                        complete = result.errors.isEmpty
                     }
-                    succeeded += 1
+                    if complete { succeeded += 1 } else { partial += 1 }
                 } catch is NativeSyncDeferred { continue }
                 catch { failed += 1 }
             }
         }
-        let summary = "成功 \(succeeded) 项，失败 \(failed) 项，跳过 \(attempted - succeeded - failed) 项"
-        if !Task.isCancelled { UserDefaults.standard.set(summary, forKey: "native.bg.refresh.lastResult") }
+        let summary = "成功 \(succeeded) 项，部分完成 \(partial) 项，失败 \(failed) 项，跳过 \(jobs.count - succeeded - failed - partial) 项"
+        UserDefaults.standard.set(Task.isCancelled ? "查询中断，" + summary : summary, forKey: "native.bg.refresh.lastResult")
         ParcelRunLog.record("后台刷新", summary)
-        return !Task.isCancelled && failed == 0
+        return !Task.isCancelled && failed == 0 && partial == 0
     }
 }

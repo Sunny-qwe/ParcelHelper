@@ -18,9 +18,9 @@ struct NativeTrackLookup {
     var receiverAddress: String = ""
     var provider: String = ""
     var pickupCode: String = ""
+    var owner: String? = nil
 }
 @MainActor enum NativeTracking {
-    private static var activeWaybills = Set<String>()
     private static let service = "com.muxui.ParcelHelper.kdniao"
     static let shippers: [(String, String)] = [
         ("", "自动识别"), ("ZTO", "中通快递"), ("SF", "顺丰速运"),
@@ -107,14 +107,6 @@ struct NativeTrackLookup {
     }
 
     static var isConfigured:Bool { !get("businessID").isEmpty && !get("apiKey").isEmpty }
-    // A documented public no-key tracking endpoint can disappear or throttle.
-    // Do not send cookies or recipient phone numbers to public fallback APIs.
-    private static let publicFallbackKey = "native.track.publicFallback.enabled"
-    nonisolated static let publicTLSIssueKey = "native.track.publicFallback.lastTLSIssue"
-    static var publicFallbackEnabled: Bool {
-        get { (UserDefaults.standard.object(forKey: publicFallbackKey) as? Bool) ?? false }
-        set { UserDefaults.standard.set(newValue, forKey: publicFallbackKey) }
-    }
     static var isKuaidi100Configured: Bool {
         !get("kuaidi100Customer").isEmpty && !get("kuaidi100Key").isEmpty
     }
@@ -139,8 +131,6 @@ struct NativeTrackLookup {
         "EMS": "ems", "JD": "jd", "DBWL": "debangwuliu",
         "HTKY": "huitongkuaidi"
     ]
-    private static var publicLastAttempt: [String: Date] = [:]
-    private static var publicSuccessCache: [String: (Date, NativeTrackLookup)] = [:]
     // Kuaidi100's realtime API documents at least 30 minutes between
     // queries for the same waybill. Cache success and suppress repeats.
     private static var kuaidi100LastAttempt: [String: Date] = [:]
@@ -238,20 +228,60 @@ struct NativeTrackLookup {
         }
         return ""
     }
+    private struct LookupKey: Hashable {
+        let mail, hint, phone: String
+        let source: String?
+        let owners: [String]
+        let generations: [Int]
+        let references: [String: PddStationReference]
+        let background, force: Bool
+        let cutoff: Date?
+        let parcel: Parcel?
+    }
+    private static var waiting: [LookupKey: [CheckedContinuation<NativeTrackLookup, Error>]] = [:]
+
     static func lookup(_ mailRaw:String, source:String?=nil, shipperCode:String="",
                        phone:String="", accountIDs: [String] = [],
                        pddLookups: [String: PddStationReference] = [:], backgroundOnly: Bool = false,
-                       newerThan: Date? = nil, bypassCache: Bool = false, webParcel: Parcel? = nil) async throws -> NativeTrackLookup {
+                       newerThan: Date? = nil, bypassCache: Bool = false, webParcel: Parcel? = nil, recordHistory: Bool = true) async throws -> NativeTrackLookup {
         let mail=mailRaw.trimmingCharacters(in:.whitespacesAndNewlines)
             .replacingOccurrences(of:" ",with:"")
         guard mail.range(of:#"^[A-Za-z0-9-]{8,40}$"#,options:.regularExpression) != nil else {
             throw NativeSyncError.badResponse("请填写有效的运单号（8 至 40 位字母、数字或短横线）")
         }
-        let key = mail.uppercased()
-        guard activeWaybills.insert(key).inserted else {
-            throw NativeSyncError.unavailable("该运单正在查询，请稍后刷新")
+        try Task.checkCancellation()
+        let scope = accountIDs + ["taobao","sf","jdexpress","pdd"].map { ParcelAccounts.activeID(for: $0) }
+        let key = LookupKey(mail: mail.uppercased(), hint: shipperCode, phone: phone, source: source,
+            owners: scope, generations: scope.map { ParcelAccounts.syncGeneration($0) }, references: pddLookups,
+            background: backgroundOnly, force: bypassCache, cutoff: newerThan, parcel: webParcel)
+        let result: NativeTrackLookup
+        if waiting[key] != nil {
+            result = try await withCheckedThrowingContinuation { waiting[key, default: []].append($0) }
+        } else {
+            waiting[key] = []
+            do {
+                result = try await performLookup(mail, source: source, shipperCode: shipperCode,
+                    phone: phone, accountIDs: accountIDs, pddLookups: pddLookups, backgroundOnly: backgroundOnly,
+                    newerThan: newerThan, bypassCache: bypassCache, webParcel: webParcel)
+                for waiter in waiting.removeValue(forKey: key) ?? [] { waiter.resume(returning: result) }
+            } catch {
+                for waiter in waiting.removeValue(forKey: key) ?? [] { waiter.resume(throwing: error) }
+                throw error
+            }
         }
-        defer { activeWaybills.remove(key) }
+        try Task.checkCancellation()
+        guard key.generations == scope.map({ ParcelAccounts.syncGeneration($0) }),
+              scope == accountIDs + ["taobao","sf","jdexpress","pdd"].map({ ParcelAccounts.activeID(for: $0) }) else {
+            throw CancellationError()
+        }
+        if recordHistory && !backgroundOnly { remember(mail) }
+        return result
+    }
+
+    private static func performLookup(_ mail:String, source:String?=nil, shipperCode:String="",
+                       phone:String="", accountIDs: [String] = [],
+                       pddLookups: [String: PddStationReference] = [:], backgroundOnly: Bool = false,
+                       newerThan: Date? = nil, bypassCache: Bool = false, webParcel: Parcel? = nil) async throws -> NativeTrackLookup {
         try Task.checkCancellation()
         var failures: [String] = []
         var statusOnly: NativeTrackLookup?
@@ -276,8 +306,48 @@ struct NativeTrackLookup {
         // This retains the original account context for friends' parcels.
         var blockedAccounts = Set<String>()
         var sourceFailure: NativeSyncError?
-        if !backgroundOnly, let native = await NativeParcelSync.lookupShipment(
-            mail, source: source, accountIDs: accountIDs, pddLookups: pddLookups, newerThan: newerThan, onPddFailure: { id, failure in
+        var carrier: NativeTrackLookup?
+        let direct = CarrierFeed.service(mail, hint: shipperCode) ?? (source == "sf" || source == "jdexpress" ? source : nil)
+        if let platform = direct {
+            let owner = accountIDs.first { ParcelAccounts.canSync(platform, accountID: $0) } ?? ParcelAccounts.activeID(for: platform)
+            if ParcelAccounts.canSync(platform, accountID: owner), await ParcelAccounts.hasSession(platform, accountID: owner) {
+                do {
+                    let response = try await CarrierTransport.fetch(platform, account: owner, mail: mail.uppercased(), tail: phone, background: backgroundOnly)
+                    let scans = try CarrierFeed.traces(response, platform: platform, mail: mail)
+                    if let latest = scans.first {
+                        let label = CarrierFeed.label(platform)
+                        let result = NativeTrackLookup(mailNo: mail, company: label, shipperCode: platform == "sf" ? "SF" : "JD",
+                            latest: latest.text, nodes: scans, provider: label, owner: owner)
+                        let needsSupplement = !pddLookups.isEmpty || webParcel?.isPending == true ||
+                            accountIDs.contains { ParcelAccounts.canSync("pdd", accountID: $0) } ||
+                            Parcel.trackingStatus(latest.text, reported: latest.status) == .pending
+                        if usable(result) && !needsSupplement { return result }
+                        carrier = result
+                        retain(result)
+                    } else if platform == "sf",
+                              let item = CarrierFeed.row(SyncJSON.dict(response["result"]), platform: platform, account: owner),
+                              item.mailNo == Parcel.waybill(mail) {
+                        retain(NativeTrackLookup(mailNo: mail, company: item.company, shipperCode: "SF",
+                            latest: item.latest, nodes: [], summaryStatus: item.summaryStatus,
+                            provider: CarrierFeed.label(platform), owner: owner))
+                    }
+                } catch is CancellationError { throw CancellationError() }
+                catch {
+                    if let problem = error as? NativeSyncError { sourceFailure = problem }
+                    failures.append(CarrierFeed.label(platform) + "暂未取得轨迹")
+                    ParcelRunLog.record(platform, "收件轨迹未取得，继续检查已授权来源")
+                }
+            }
+        }
+        try Task.checkCancellation()
+        var owners = accountIDs
+        if !owners.contains(where: { ParcelAccounts.canSync("taobao", accountID: $0) }),
+           PlatformSession.isEnabled("cainiao") {
+            let fallback = ParcelAccounts.activeID(for: "taobao")
+            if await ParcelAccounts.hasSession("taobao", accountID: fallback) { owners.append(fallback) }
+        }
+        if let native = await NativeParcelSync.lookupShipment(
+            mail, source: source, accountIDs: owners, pddLookups: pddLookups, newerThan: newerThan, onPddFailure: { id, failure in
                 switch failure {
                 case .verify:
                     blockedAccounts.insert(id)
@@ -289,18 +359,31 @@ struct NativeTrackLookup {
                 }
             }) {
             try Task.checkCancellation()
+            if var direct = carrier {
+                direct.nodes = TrackMerge.ordered(direct.nodes + native.nodes)
+                if let latest = direct.nodes.first {
+                    direct.latest = latest.text
+                    let state = Parcel.trackingStatus(latest.text, reported: latest.status)
+                    if state == .pending || (state == nil && native.summaryStatus == .pending && webParcel?.isPending == true) {
+                        direct.pickupCode = native.pickupCode.isEmpty ? TrackMerge.pickupInRoute(direct.nodes) ?? "" : native.pickupCode
+                    }
+                }
+                if usable(direct) { return direct }
+                retain(direct)
+            }
             let unchanged = newerThan != nil && TrackMerge.latest(native.nodes).flatMap { TrackMerge.date($0.time) } == newerThan
             let missingCode = webParcel?.isPending == true && webParcel?.displayCode.isEmpty == true &&
                 native.pickupCode.isEmpty && native.summaryStatus != .picked && native.summaryStatus != .signed
             let checkWeb = native.provider == "拼多多" && ((unchanged && webParcel?.isTransit == true) || missingCode)
             if !checkWeb && ((!native.pickupCode.isEmpty && webParcel?.isPending == true) || usable(native) || (native.nodes.isEmpty && native.summaryStatus != nil)) {
                 ParcelRunLog.record("物流查询", "来源平台返回 \(native.nodes.count) 条真实物流节点")
-                if !backgroundOnly { remember(mail) }
                 return native
             }
             retain(native)
         }
 
+
+        if let carrier, usable(carrier) { return carrier }
 
         // Only the original shopping account can open its order page.
         // Station references alone never authorize an order lookup.
@@ -312,7 +395,6 @@ struct NativeTrackLookup {
                 let page = try await PddSingleOrderReader.lookup(account: owner, order: sn, mail: mail)
                 try Task.checkCancellation()
                 if usable(page) || (page.nodes.isEmpty && page.summaryStatus != nil) {
-                    remember(mail)
                     return page
                 }
                 retain(page)
@@ -330,7 +412,6 @@ struct NativeTrackLookup {
                 try Task.checkCancellation()
                 if usable(found) {
                     ParcelRunLog.record("快递鸟", "备用查询成功：节点 \(found.nodes.count) 条")
-                    if !backgroundOnly { remember(mail) }
                     return found
                 }
                 retain(found)
@@ -349,7 +430,6 @@ struct NativeTrackLookup {
                 try Task.checkCancellation()
                 if usable(found) {
                     ParcelRunLog.record("快递100", "备用查询成功：节点 \(found.nodes.count) 条")
-                    if !backgroundOnly { remember(mail) }
                     return found
                 }
                 retain(found)
@@ -360,42 +440,25 @@ struct NativeTrackLookup {
             }
         }
 
-        try Task.checkCancellation()
-        if publicFallbackEnabled {
-            do {
-                let found = try await publicLookup(mail, bypassCache: bypassCache)
-                try Task.checkCancellation()
-                if usable(found) {
-                    ParcelRunLog.record("公开查询", "备用查询成功：节点 \(found.nodes.count) 条")
-                    if !backgroundOnly { remember(mail) }
-                    return found
-                }
-                retain(found)
-                ParcelRunLog.record("公开查询", "轨迹较旧或为空，继续尝试其他已启用来源")
-            } catch {
-                ParcelRunLog.record("公开查询", error.localizedDescription, level: "警告")
-                failures.append("公开接口：" + error.localizedDescription)
-            }
-        }
-
         // A verified first-party status is more useful than an error when
         // none of the backup providers supplies a full event timeline.
         try Task.checkCancellation()
         if let olderRoute {
-            if !backgroundOnly { remember(mail) }
+            if newerThan != nil && !usable(olderRoute) {
+                throw NativeSyncError.unavailable("仅返回较旧物流，保留已有轨迹")
+            }
             return olderRoute
         }
         if let statusOnly {
-            if !backgroundOnly { remember(mail) }
             return statusOnly
         }
         if let sourceFailure { throw sourceFailure }
         let detail = failures.isEmpty ? "" :
             "；" + failures.prefix(3).joined(separator: "；")
-        if !publicFallbackEnabled && !isConfigured && !isKuaidi100Configured {
+        if !isConfigured && !isKuaidi100Configured {
             if newerThan != nil { throw NativeSyncError.unavailable("来源平台未返回有效数据，请检查账号授权或稍后重试。") }
             throw NativeSyncError.unavailable(
-                "当前平台暂无有效轨迹，可在「账号授权」配置物流 API 或开启免费查询。")
+                "当前平台暂无有效轨迹，请检查菜鸟登录状态，或在「账号授权」配置快递鸟、快递100。")
         }
         throw NativeSyncError.unavailable(
             "暂未查到物流轨迹" + detail)
@@ -587,95 +650,5 @@ struct NativeTrackLookup {
         case "2", "203", "204": return .exception
         default: return nil
         }
-    }
-
-    // Publicly documented free endpoint. As third-party availability is not
-    // guaranteed, throttle it independently and accept ONLY matching
-    // waybill numbers plus timestamped textual tracking events.
-    // Docs: https://api.aa1.cn/doc/szx-express-tracking.html
-    private static func publicLookup(_ mail: String, bypassCache: Bool) async throws -> NativeTrackLookup {
-        if !bypassCache, let cached = publicSuccessCache[mail],
-           Date().timeIntervalSince(cached.0) < 180 {
-            var data = cached.1
-            data.provider = "公开接口（短时缓存）"
-            return data
-        }
-        if let previous = publicLastAttempt[mail],
-           Date().timeIntervalSince(previous) < 180 {
-            throw NativeSyncError.unavailable("免费接口限频中，请稍后查询")
-        }
-        publicLastAttempt[mail] = Date()
-        var parts = URLComponents(string:
-            "https://api.dev.songzixian.com/api/express/tracking")!
-        parts.queryItems = [
-            .init(name: "dataSource", value: "nationwide_express"),
-            .init(name: "trackingNumber", value: mail)
-        ]
-        guard let url = parts.url, url.host == "api.dev.songzixian.com" else {
-            throw NativeSyncError.badResponse("公开接口地址异常")
-        }
-        var req = URLRequest(url: url,
-                             cachePolicy: .reloadIgnoringLocalCacheData,
-                             timeoutInterval: 10)
-        req.httpShouldHandleCookies = false
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.urlCache = nil
-        config.timeoutIntervalForRequest = 10
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: req)
-        } catch let error as URLError {
-            if error.code == .cancelled { throw error }
-            // Never bypass HTTPS certificate validation or downgrade to HTTP.
-            let tlsCodes: [URLError.Code] = [
-                .secureConnectionFailed, .serverCertificateUntrusted,
-                .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot,
-                .serverCertificateNotYetValid, .clientCertificateRejected
-            ]
-            if tlsCodes.contains(error.code) {
-                let message = error.code == .serverCertificateHasBadDate ?
-                    "免费查询服务的 HTTPS 证书有效期异常" : "免费查询服务的 HTTPS 验证失败"
-                UserDefaults.standard.set(message, forKey: publicTLSIssueKey)
-                throw NativeSyncError.unavailable(message)
-            }
-            throw NativeSyncError.unavailable("免费接口网络不可用")
-        }
-        UserDefaults.standard.removeObject(forKey: publicTLSIssueKey)
-        guard let http = response as? HTTPURLResponse,
-              http.statusCode == 200, data.count < 500_000,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              (json["code"] as? Int) == 200,
-              let payload = json["data"] as? [String: Any] else {
-            throw NativeSyncError.unavailable("公开接口暂不可用")
-        }
-        guard let responseMail = payload["trackingNumber"] as? String,
-              responseMail.caseInsensitiveCompare(mail) == .orderedSame else {
-            throw NativeSyncError.badResponse("公开接口返回运单号不匹配")
-        }
-        let nodes = (payload["trackingDetails"] as? [[String: Any]] ?? [])
-            .compactMap { node -> TrackNode? in
-                let text = node["description"] as? String ?? ""
-                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    return nil
-                }
-                return TrackNode(time: node["time"] as? String ?? "", text: text)
-            }
-            .sorted { $0.time > $1.time }
-        guard !nodes.isEmpty else {
-            throw NativeSyncError.unavailable("公开接口暂无物流轨迹")
-        }
-        let result = NativeTrackLookup(mailNo: mail,
-            company: payload["courierName"] as? String ?? "",
-            shipperCode: payload["courierCode"] as? String ?? "",
-            latest: nodes[0].text, nodes: Array(nodes.prefix(60)),
-            provider: "公开接口（Songzixian）")
-        publicSuccessCache[mail] = (Date(), result)
-        return result
     }
 }
